@@ -80,6 +80,7 @@ import {
 import {
   ClipboardSelectionData,
   InfiniteCanvasEngine,
+  LayerStructureSnapshot,
 } from './engine/InfiniteCanvasEngine';
 import {
   computeAutoFitWorldSize,
@@ -658,6 +659,14 @@ export default function App() {
   >(null);
   const [transformSession, setTransformSession] =
     useState<ActiveTransformSession | null>(null);
+  const [transformHistoryCounts, setTransformHistoryCounts] = useState({
+    undo: 0,
+    redo: 0,
+  });
+  const transformHistoryRef = useRef<{
+    undo: Array<{transform: SelectionTransform; trimSpec?: ImageTrimSpec}>;
+    redo: Array<{transform: SelectionTransform; trimSpec?: ImageTrimSpec}>;
+  }>({undo: [], redo: []});
   const [activeTransformHandle, setActiveTransformHandle] =
     useState<TransformHandleId | null>(null);
   const [selectionLayerScope, setSelectionLayerScope] =
@@ -1289,10 +1298,25 @@ export default function App() {
       try {
         if (!options?.skipFlushPrevious) {
           finalizeCanvasInteractionsRef.current?.(true);
+          if (transformSessionRef.current) {
+            engine.commitSelectionTransform();
+            transformSessionRef.current = null;
+            setTransformSession(null);
+            activeImageSourceRef.current = null;
+            setActiveImageSource(null);
+            setShowImageTrimModal(false);
+          }
+          transformHistoryRef.current = {undo: [], redo: []};
+          setTransformHistoryCounts({undo: 0, redo: 0});
           if (activeBoardRef.current && activePageRef.current) {
             persistBoardMetadata(activeBoardRef.current, true);
           }
           await engine.flushDirtyTiles();
+        } else {
+          transformSessionRef.current = null;
+          setTransformSession(null);
+          transformHistoryRef.current = {undo: [], redo: []};
+          setTransformHistoryCounts({undo: 0, redo: 0});
         }
 
         engine.setPageBounds({width: book.pageWidth, height: book.pageHeight});
@@ -1589,6 +1613,146 @@ export default function App() {
     };
   }, []);
 
+  const syncTransformHistoryCounts = useCallback(() => {
+    setTransformHistoryCounts({
+      undo: transformHistoryRef.current.undo.length,
+      redo: transformHistoryRef.current.redo.length,
+    });
+  }, []);
+
+  const clearTransformHistory = useCallback(() => {
+    transformHistoryRef.current = {undo: [], redo: []};
+    setTransformHistoryCounts({undo: 0, redo: 0});
+  }, []);
+
+  const captureTransformSnapshot = useCallback((): {
+    transform: SelectionTransform;
+    trimSpec?: ImageTrimSpec;
+  } | null => {
+    const session = transformSessionRef.current;
+    if (!session) return null;
+    const src =
+      session.mode === 'image' ? activeImageSourceRef.current : null;
+    return {
+      transform: {...session.transform},
+      trimSpec: src ? {...src.trimSpec} : undefined,
+    };
+  }, []);
+
+  const pushTransformHistory = useCallback(
+    (snap: {transform: SelectionTransform; trimSpec?: ImageTrimSpec} | null) => {
+      if (!snap) return;
+      const stack = transformHistoryRef.current;
+      stack.undo.push({
+        transform: {...snap.transform},
+        trimSpec: snap.trimSpec ? {...snap.trimSpec} : undefined,
+      });
+      if (stack.undo.length > 50) {
+        stack.undo.splice(0, stack.undo.length - 50);
+      }
+      stack.redo = [];
+      syncTransformHistoryCounts();
+    },
+    [syncTransformHistoryCounts]
+  );
+
+  const applyTransformHistorySnapshot = useCallback(
+    (snap: {transform: SelectionTransform; trimSpec?: ImageTrimSpec}) => {
+      const session = transformSessionRef.current;
+      const engine = engineRef.current;
+      if (!session || !engine) return;
+
+      if (
+        session.mode === 'image' &&
+        snap.trimSpec &&
+        activeImageSourceRef.current
+      ) {
+        const src = activeImageSourceRef.current;
+        const curSpec = src.trimSpec;
+        const targetSpec = snap.trimSpec;
+        const trimChanged =
+          curSpec.shape !== targetSpec.shape ||
+          Math.abs(curSpec.x - targetSpec.x) > 1e-5 ||
+          Math.abs(curSpec.y - targetSpec.y) > 1e-5 ||
+          Math.abs(curSpec.w - targetSpec.w) > 1e-5 ||
+          Math.abs(curSpec.h - targetSpec.h) > 1e-5;
+
+        if (trimChanged) {
+          const trimmedCanvas = renderTrimmedImageCanvas(
+            src.originalCanvas,
+            targetSpec
+          );
+          const prevCenterOffsetLocal: Point2D = {
+            x: (curSpec.x + curSpec.w * 0.5 - 0.5) * src.originalWorldWidth,
+            y: (curSpec.y + curSpec.h * 0.5 - 0.5) * src.originalWorldHeight,
+          };
+          const nextCenterOffsetLocal: Point2D = {
+            x:
+              (targetSpec.x + targetSpec.w * 0.5 - 0.5) *
+              src.originalWorldWidth,
+            y:
+              (targetSpec.y + targetSpec.h * 0.5 - 0.5) *
+              src.originalWorldHeight,
+          };
+          const nextWorldWidth = Math.max(
+            4,
+            src.originalWorldWidth * targetSpec.w
+          );
+          const nextWorldHeight = Math.max(
+            4,
+            src.originalWorldHeight * targetSpec.h
+          );
+
+          const updated = engine.replaceImageInsertSource(
+            trimmedCanvas,
+            nextWorldWidth,
+            nextWorldHeight,
+            prevCenterOffsetLocal,
+            nextCenterOffsetLocal,
+            targetSpec.shape
+          );
+          if (updated) {
+            const exactTransform: SelectionTransform = {...snap.transform};
+            engine.updateSelectionTransform(exactTransform);
+
+            const nextSource = {
+              ...src,
+              trimSpec: {...targetSpec},
+            };
+            activeImageSourceRef.current = nextSource;
+            setActiveImageSource(nextSource);
+
+            activeSelectionRef.current = updated.baseRegion;
+            setActiveSelection(updated.baseRegion);
+
+            const nextSession: ActiveTransformSession = {
+              ...session,
+              targetLayerIds: updated.layerIds,
+              sourceBounds: updated.sourceBounds,
+              originCenter: updated.originCenter,
+              transform: exactTransform,
+            };
+            transformSessionRef.current = nextSession;
+            setTransformSession(nextSession);
+            requestRender();
+            return;
+          }
+        }
+      }
+
+      const exactTransform: SelectionTransform = {...snap.transform};
+      const nextSession: ActiveTransformSession = {
+        ...session,
+        transform: exactTransform,
+      };
+      transformSessionRef.current = nextSession;
+      setTransformSession(nextSession);
+      engine.updateSelectionTransform(exactTransform);
+      requestRender();
+    },
+    [requestRender]
+  );
+
   const commitActiveTransform = useCallback(
     (silent = false): SelectionRegion | null => {
       const currentSession = transformSessionRef.current;
@@ -1604,6 +1768,7 @@ export default function App() {
       const committed = engineRef.current?.commitSelectionTransform() ?? null;
       transformSessionRef.current = null;
       setTransformSession(null);
+      clearTransformHistory();
       setActiveTransformHandle(null);
       activeImageSourceRef.current = null;
       setActiveImageSource(null);
@@ -1636,7 +1801,13 @@ export default function App() {
       }
       return committed;
     },
-    [applySelectionState, clearImageQueue, requestRender, showToast]
+    [
+      applySelectionState,
+      clearImageQueue,
+      clearTransformHistory,
+      requestRender,
+      showToast,
+    ]
   );
 
   const cancelActiveTransform = useCallback(() => {
@@ -1647,6 +1818,7 @@ export default function App() {
     const restored = engineRef.current?.cancelSelectionTransform() ?? null;
     transformSessionRef.current = null;
     setTransformSession(null);
+    clearTransformHistory();
     setActiveTransformHandle(null);
     activeImageSourceRef.current = null;
     setActiveImageSource(null);
@@ -1656,7 +1828,7 @@ export default function App() {
     if (hasQueuedImages) {
       void startNextQueuedImageRef.current(imageQueueRef.current.generation);
     }
-  }, [applySelectionState, requestRender]);
+  }, [applySelectionState, clearTransformHistory, requestRender]);
 
   const clearActiveSelection = useCallback(() => {
     clearImageQueue();
@@ -2229,6 +2401,10 @@ export default function App() {
     if (transformSessionRef.current) {
       commitActiveTransform(true);
     }
+    const beforeSnapshot: LayerStructureSnapshot = {
+      layers: board.layers.map((l) => ({...l})),
+      activeLayerId: activeLayerIdRef.current,
+    };
     const newLayer = createNextLayer(board.layers);
     const activeIdx = board.layers.findIndex(
       (l) => l.id === activeLayerIdRef.current
@@ -2239,6 +2415,15 @@ export default function App() {
       newLayer,
       ...board.layers.slice(insertAt),
     ]);
+    const afterSnapshot: LayerStructureSnapshot = {
+      layers: nextLayers.map((l) => ({...l})),
+      activeLayerId: newLayer.id,
+    };
+    engineRef.current?.recordLayerStructureChange(
+      beforeSnapshot,
+      afterSnapshot
+    );
+
     const updated: BoardRecord = {
       ...board,
       layers: nextLayers,
@@ -2279,22 +2464,6 @@ export default function App() {
     showToast,
   ]);
 
-  const deleteSketchbookLayerTiles = useCallback(
-    async (pageId: string, layerId: LayerId) => {
-      const adapter = storageAdapterRef.current;
-      const book = activeBookRef.current;
-      if (!adapter || !book) return;
-      const existingTiles = await adapter.loadPageTiles(book.id, pageId);
-      const delKeys = existingTiles
-        .filter((t) => t.layerId === layerId)
-        .map((t) => t.key);
-      if (delKeys.length > 0) {
-        await adapter.savePageTilesBatch(book.id, pageId, [], delKeys);
-      }
-    },
-    []
-  );
-
   const handleDeleteLayer = useCallback(
     (id: LayerId) => {
       const board = activeBoardRef.current;
@@ -2317,13 +2486,28 @@ export default function App() {
       }
       clearActiveSelection();
 
+      const beforeSnapshot: LayerStructureSnapshot = {
+        layers: board.layers.map((l) => ({...l})),
+        activeLayerId: activeLayerIdRef.current,
+      };
       const remaining = board.layers.filter((l) => l.id !== id);
       const nextLayers = reindexLayers(remaining);
       const fallbackLayer =
         nextLayers[Math.min(targetIdx, nextLayers.length - 1)] ?? nextLayers[0];
+      const nextActiveLayerId =
+        activeLayerIdRef.current === id && fallbackLayer
+          ? fallbackLayer.id
+          : activeLayerIdRef.current;
+      const afterSnapshot: LayerStructureSnapshot = {
+        layers: nextLayers.map((l) => ({...l})),
+        activeLayerId: nextActiveLayerId,
+      };
 
-      engineRef.current?.deleteLayerTiles(id);
-      void deleteSketchbookLayerTiles(board.id, id);
+      engineRef.current?.deleteLayerWithHistory(
+        id,
+        beforeSnapshot,
+        afterSnapshot
+      );
 
       const updated: BoardRecord = {
         ...board,
@@ -2334,9 +2518,9 @@ export default function App() {
       setActiveBoard(updated);
       scheduleBoardSave(updated, true);
 
-      if (activeLayerIdRef.current === id && fallbackLayer) {
-        activeLayerIdRef.current = fallbackLayer.id;
-        setActiveLayerId(fallbackLayer.id);
+      if (activeLayerIdRef.current !== nextActiveLayerId) {
+        activeLayerIdRef.current = nextActiveLayerId;
+        setActiveLayerId(nextActiveLayerId);
       }
 
       if (pasteTargetLayerIdRef.current === id && fallbackLayer) {
@@ -2377,7 +2561,6 @@ export default function App() {
       cancelActiveTransform,
       clearActiveSelection,
       clearImageQueue,
-      deleteSketchbookLayerTiles,
       isTouchDevice,
       requestRender,
       scheduleBoardSave,
@@ -2405,13 +2588,26 @@ export default function App() {
       }
       clearActiveSelection();
 
-      engine.mergeLayerDown(upper.id, lower.id, upper.visible ? upper.opacity : 0);
-      engine.deleteLayerTiles(upper.id);
-      void deleteSketchbookLayerTiles(board.id, upper.id);
-
+      const beforeSnapshot: LayerStructureSnapshot = {
+        layers: board.layers.map((l) => ({...l})),
+        activeLayerId: activeLayerIdRef.current,
+      };
       const nextLayers = reindexLayers(
         board.layers.filter((l) => l.id !== upper.id)
       );
+      const afterSnapshot: LayerStructureSnapshot = {
+        layers: nextLayers.map((l) => ({...l})),
+        activeLayerId: lower.id,
+      };
+
+      engine.mergeLayerDownWithHistory(
+        upper.id,
+        lower.id,
+        upper.visible ? upper.opacity : 0,
+        beforeSnapshot,
+        afterSnapshot
+      );
+
       const updated: BoardRecord = {
         ...board,
         layers: nextLayers,
@@ -2421,9 +2617,14 @@ export default function App() {
       setActiveBoard(updated);
       activeLayerIdRef.current = lower.id;
       setActiveLayerId(lower.id);
-      setSelectionCustomLayerIds((prev) =>
-        prev.filter((lid) => lid !== upper.id)
-      );
+      if (pasteTargetLayerIdRef.current === upper.id) {
+        pasteTargetLayerIdRef.current = lower.id;
+        setPasteTargetLayerId(lower.id);
+      }
+      setSelectionCustomLayerIds((prev) => {
+        const filtered = prev.filter((lid) => lid !== upper.id);
+        return filtered.length > 0 ? filtered : [lower.id];
+      });
       scheduleBoardSave(updated, true);
 
       if (activeBookRef.current) {
@@ -2444,7 +2645,6 @@ export default function App() {
       clearActiveSelection,
       clearImageQueue,
       commitActiveTransform,
-      deleteSketchbookLayerTiles,
       isTouchDevice,
       requestRender,
       scheduleBoardSave,
@@ -3209,10 +3409,22 @@ export default function App() {
       if (transformSessionRef.current) {
         commitActiveTransform(true);
       }
+      const beforeSnapshot: LayerStructureSnapshot = {
+        layers: board.layers.map((l) => ({...l})),
+        activeLayerId: activeLayerIdRef.current,
+      };
       const reordered = [...board.layers];
       const [moved] = reordered.splice(fromIdx, 1);
       reordered.splice(clampedTarget, 0, moved);
       const nextLayers = reindexLayers(reordered);
+      const afterSnapshot: LayerStructureSnapshot = {
+        layers: nextLayers.map((l) => ({...l})),
+        activeLayerId: activeLayerIdRef.current,
+      };
+      engineRef.current?.recordLayerStructureChange(
+        beforeSnapshot,
+        afterSnapshot
+      );
       const updated: BoardRecord = {
         ...board,
         layers: nextLayers,
@@ -3377,6 +3589,7 @@ export default function App() {
         transform: started.transform,
         mode,
       };
+      clearTransformHistory();
       transformSessionRef.current = session;
       setTransformSession(session);
       requestRender();
@@ -3390,7 +3603,12 @@ export default function App() {
       }
       return session;
     },
-    [requestRender, resolveEditableSelectionTargets, showToast]
+    [
+      clearTransformHistory,
+      requestRender,
+      resolveEditableSelectionTargets,
+      showToast,
+    ]
   );
 
   const handleCopyOrCutSelection = useCallback(
@@ -3634,6 +3852,7 @@ export default function App() {
         transform: started.transform,
         mode: 'paste',
       };
+      clearTransformHistory();
       transformSessionRef.current = session;
       setTransformSession(session);
       requestRender();
@@ -3644,7 +3863,7 @@ export default function App() {
       );
       return true;
     },
-    [commitActiveTransform, requestRender, showToast]
+    [clearTransformHistory, commitActiveTransform, requestRender, showToast]
   );
 
   const handlePasteFromOsClipboard = useCallback(async () => {
@@ -3806,6 +4025,7 @@ export default function App() {
           queueIndex: queueTotal > 1 ? queueIndex : undefined,
           queueTotal: queueTotal > 1 ? queueTotal : undefined,
         };
+        clearTransformHistory();
         transformSessionRef.current = session;
         setTransformSession(session);
         requestRender();
@@ -3822,7 +4042,7 @@ export default function App() {
         return;
       }
     },
-    [clearImageQueue, requestRender, showToast]
+    [clearImageQueue, clearTransformHistory, requestRender, showToast]
   );
   startNextQueuedImageRef.current = startNextQueuedImage;
 
@@ -3836,11 +4056,23 @@ export default function App() {
         return;
       }
 
+      const prevSpec = src.trimSpec;
+      const trimChanged =
+        prevSpec.shape !== nextSpec.shape ||
+        Math.abs(prevSpec.x - nextSpec.x) > 1e-5 ||
+        Math.abs(prevSpec.y - nextSpec.y) > 1e-5 ||
+        Math.abs(prevSpec.w - nextSpec.w) > 1e-5 ||
+        Math.abs(prevSpec.h - nextSpec.h) > 1e-5;
+      if (!trimChanged) {
+        setShowImageTrimModal(false);
+        return;
+      }
+
+      const beforeSnap = captureTransformSnapshot();
       const trimmedCanvas = renderTrimmedImageCanvas(
         src.originalCanvas,
         nextSpec
       );
-      const prevSpec = src.trimSpec;
       const prevCenterOffsetLocal: Point2D = {
         x: (prevSpec.x + prevSpec.w * 0.5 - 0.5) * src.originalWorldWidth,
         y: (prevSpec.y + prevSpec.h * 0.5 - 0.5) * src.originalWorldHeight,
@@ -3864,6 +4096,8 @@ export default function App() {
         setShowImageTrimModal(false);
         return;
       }
+
+      pushTransformHistory(beforeSnap);
 
       const nextSource = {
         ...src,
@@ -3895,7 +4129,7 @@ export default function App() {
           : 'トリミングを全体に戻しました'
       );
     },
-    [requestRender, showToast]
+    [captureTransformSnapshot, pushTransformHistory, requestRender, showToast]
   );
 
   const enqueueImageFiles = useCallback(
@@ -4206,6 +4440,7 @@ export default function App() {
       const session = transformSessionRef.current;
       const engine = engineRef.current;
       if (!session || !engine) return;
+      pushTransformHistory(captureTransformSnapshot());
       const nextTransform: SelectionTransform = {
         ...session.transform,
         flipX: axis === 'x' ? !session.transform.flipX : session.transform.flipX,
@@ -4220,7 +4455,7 @@ export default function App() {
       engine.updateSelectionTransform(nextTransform);
       requestRender();
     },
-    [requestRender]
+    [captureTransformSnapshot, pushTransformHistory, requestRender]
   );
 
   const handleResetTransform = useCallback(() => {
@@ -4235,6 +4470,17 @@ export default function App() {
     if (typeof session.initialRotation === 'number') {
       identity.rotation = session.initialRotation;
     }
+    const cur = session.transform;
+    const unchanged =
+      Math.abs(cur.centerX - identity.centerX) < 1e-4 &&
+      Math.abs(cur.centerY - identity.centerY) < 1e-4 &&
+      Math.abs(cur.scaleX - identity.scaleX) < 1e-4 &&
+      Math.abs(cur.scaleY - identity.scaleY) < 1e-4 &&
+      Math.abs(cur.rotation - identity.rotation) < 1e-4 &&
+      cur.flipX === identity.flipX &&
+      cur.flipY === identity.flipY;
+    if (unchanged) return;
+    pushTransformHistory(captureTransformSnapshot());
     const nextSession: ActiveTransformSession = {
       ...session,
       transform: identity,
@@ -4243,7 +4489,7 @@ export default function App() {
     setTransformSession(nextSession);
     engine.updateSelectionTransform(identity);
     requestRender();
-  }, [requestRender]);
+  }, [captureTransformSnapshot, pushTransformHistory, requestRender]);
 
   // Interactive Transform Gizmo Drag (window-level tracking for smooth corner/edge/rotate/move)
   const handleStartTransformHandle = useCallback(
@@ -4256,6 +4502,15 @@ export default function App() {
       e.preventDefault();
       const session = explicitSession ?? transformSessionRef.current;
       if (!session) return;
+
+      const beforeDragSnap = {
+        transform: {...session.transform},
+        trimSpec:
+          session.mode === 'image' && activeImageSourceRef.current
+            ? {...activeImageSourceRef.current.trimSpec}
+            : undefined,
+      };
+      let didMutateTransform = false;
 
       const pointerId = e.pointerId;
       const startWorld = screenToWorld(
@@ -4389,6 +4644,16 @@ export default function App() {
             initialTransform.centerY + (shiftLocalX * sin + shiftLocalY * cos);
         }
 
+        if (
+          Math.abs(nextTransform.centerX - initialTransform.centerX) > 1e-4 ||
+          Math.abs(nextTransform.centerY - initialTransform.centerY) > 1e-4 ||
+          Math.abs(nextTransform.scaleX - initialTransform.scaleX) > 1e-4 ||
+          Math.abs(nextTransform.scaleY - initialTransform.scaleY) > 1e-4 ||
+          Math.abs(nextTransform.rotation - initialTransform.rotation) > 1e-4
+        ) {
+          didMutateTransform = true;
+        }
+
         const updatedSession: ActiveTransformSession = {
           ...curSession,
           transform: nextTransform,
@@ -4406,13 +4671,16 @@ export default function App() {
         window.removeEventListener('pointercancel', onWindowUp);
         setActiveTransformHandle(null);
         setIsActivelyDrawing(false);
+        if (didMutateTransform && transformSessionRef.current) {
+          pushTransformHistory(beforeDragSnap);
+        }
       };
 
       window.addEventListener('pointermove', onWindowMove);
       window.addEventListener('pointerup', onWindowUp);
       window.addEventListener('pointercancel', onWindowUp);
     },
-    [requestRender]
+    [pushTransformHistory, requestRender]
   );
 
   const handleChangeBackgroundColor = useCallback(
@@ -5661,6 +5929,7 @@ export default function App() {
     keyCode: string | null;
     stepsExecuted: number;
     didStepDuringRepeat: boolean;
+    didLayerChangeDuringRepeat: boolean;
   }>({
     timerId: null,
     direction: null,
@@ -5668,7 +5937,94 @@ export default function App() {
     keyCode: null,
     stepsExecuted: 0,
     didStepDuringRepeat: false,
+    didLayerChangeDuringRepeat: false,
   });
+
+  const applyRestoredLayerState = useCallback(
+    (restored: LayerStructureSnapshot, deferPersist: boolean) => {
+      const board = activeBoardRef.current;
+      if (!board) return;
+
+      // Preserve non-structural attributes (visibility/lock/opacity/name) for layers that
+      // stayed alive, while restoring full metadata for layers revived from deletion/merge.
+      const currentById = new Map(board.layers.map((l) => [l.id, l]));
+      const nextLayers = reindexLayers(
+        restored.layers.map((snapLayer) => {
+          const live = currentById.get(snapLayer.id);
+          if (!live) {
+            return {...snapLayer};
+          }
+          return {
+            ...snapLayer,
+            name: live.name,
+            visible: live.visible,
+            locked: live.locked,
+            opacity: live.opacity,
+          };
+        })
+      );
+      if (nextLayers.length === 0) return;
+
+      const nextActiveLayerId = nextLayers.some(
+        (l) => l.id === restored.activeLayerId
+      )
+        ? restored.activeLayerId
+        : nextLayers[0].id;
+
+      const updated: BoardRecord = {
+        ...board,
+        layers: nextLayers,
+        updatedAt: Date.now(),
+      };
+      activeBoardRef.current = updated;
+      setActiveBoard(updated);
+
+      activeLayerIdRef.current = nextActiveLayerId;
+      setActiveLayerId(nextActiveLayerId);
+
+      if (!nextLayers.some((l) => l.id === pasteTargetLayerIdRef.current)) {
+        pasteTargetManuallySetRef.current = false;
+        const nextPaste =
+          nextLayers.find((l) => l.id === nextActiveLayerId && isLayerEditable(l)) ??
+          nextLayers.find((l) => isLayerEditable(l)) ??
+          nextLayers[0];
+        pasteTargetLayerIdRef.current = nextPaste.id;
+        setPasteTargetLayerId(nextPaste.id);
+      }
+
+      const validIdSet = new Set(nextLayers.map((l) => l.id));
+      const revivedIds = nextLayers
+        .filter((l) => !currentById.has(l.id))
+        .map((l) => l.id);
+      setSelectionCustomLayerIds((prev) => {
+        const filtered = prev.filter((id) => validIdSet.has(id));
+        for (const rid of revivedIds) {
+          if (!filtered.includes(rid)) filtered.push(rid);
+        }
+        return filtered.length > 0 ? filtered : [nextActiveLayerId];
+      });
+
+      if (activeBookRef.current && engineRef.current) {
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: activeBookRef.current.pageWidth,
+            pageHeight: activeBookRef.current.pageHeight,
+            layerCount: nextLayers.length,
+            activeTileCount: engineRef.current.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
+      }
+
+      engineRef.current?.invalidateCompositeCache();
+      if (deferPersist) {
+        historyRepeatRef.current.didLayerChangeDuringRepeat = true;
+      } else {
+        scheduleBoardSave(updated, true);
+      }
+    },
+    [isTouchDevice, scheduleBoardSave]
+  );
 
   const stopHistoryRepeat = useCallback(() => {
     const state = historyRepeatRef.current;
@@ -5676,40 +6032,88 @@ export default function App() {
       window.clearTimeout(state.timerId);
       state.timerId = null;
     }
-    const shouldPersist = state.didStepDuringRepeat;
+    const shouldPersistTiles = state.didStepDuringRepeat;
+    const shouldPersistLayers = state.didLayerChangeDuringRepeat;
     state.direction = null;
     state.source = null;
     state.keyCode = null;
     state.stepsExecuted = 0;
     state.didStepDuringRepeat = false;
-    if (shouldPersist) {
+    state.didLayerChangeDuringRepeat = false;
+    if (shouldPersistTiles) {
       engineRef.current?.schedulePersistNow();
     }
-  }, []);
+    if (shouldPersistLayers && activeBoardRef.current) {
+      scheduleBoardSave(activeBoardRef.current, true);
+    }
+  }, [scheduleBoardSave]);
+
+  const hasMoreHistoryStep = useCallback(
+    (direction: 'undo' | 'redo'): boolean => {
+      if (transformSessionRef.current) {
+        // While holding Undo during floating transform, stop cleanly at initial state
+        // so continuous repeat never accidentally cancels the whole placement.
+        return direction === 'undo'
+          ? transformHistoryRef.current.undo.length > 0
+          : transformHistoryRef.current.redo.length > 0;
+      }
+      return direction === 'undo'
+        ? (engineRef.current?.canUndo() ?? false)
+        : (engineRef.current?.canRedo() ?? false);
+    },
+    []
+  );
 
   const runHistoryStep = useCallback(
     (direction: 'undo' | 'redo', deferPersist: boolean): boolean => {
       finalizeCanvasInteractionsRef.current?.(true);
-      if (direction === 'undo') {
-        if (transformSessionRef.current) {
+      if (transformSessionRef.current) {
+        const stack = transformHistoryRef.current;
+        if (direction === 'undo') {
+          const prevSnap = stack.undo.pop();
+          if (prevSnap) {
+            const curSnap = captureTransformSnapshot();
+            if (curSnap) {
+              stack.redo.push(curSnap);
+            }
+            applyTransformHistorySnapshot(prevSnap);
+            syncTransformHistoryCounts();
+            return true;
+          }
           cancelActiveTransform();
-          // Return false so cancelling a transform never cascades into continuous undo
+          // Return false so cancelling a placement never cascades into continuous undo
           return false;
         }
-        const ok = engineRef.current?.undo({deferPersist}) ?? false;
-        if (ok) {
-          requestRender();
+        const nextSnap = stack.redo.pop();
+        if (!nextSnap) return false;
+        const curSnap = captureTransformSnapshot();
+        if (curSnap) {
+          stack.undo.push(curSnap);
         }
-        return ok;
+        applyTransformHistorySnapshot(nextSnap);
+        syncTransformHistoryCounts();
+        return true;
       }
-      if (transformSessionRef.current) return false;
-      const ok = engineRef.current?.redo({deferPersist}) ?? false;
-      if (ok) {
-        requestRender();
+
+      const res =
+        direction === 'undo'
+          ? engineRef.current?.undo({deferPersist})
+          : engineRef.current?.redo({deferPersist});
+      if (!res?.applied) return false;
+      if (res.layerState) {
+        applyRestoredLayerState(res.layerState, deferPersist);
       }
-      return ok;
+      requestRender();
+      return true;
     },
-    [cancelActiveTransform, requestRender]
+    [
+      applyRestoredLayerState,
+      applyTransformHistorySnapshot,
+      cancelActiveTransform,
+      captureTransformSnapshot,
+      requestRender,
+      syncTransformHistoryCounts,
+    ]
   );
 
   const startHistoryRepeat = useCallback(
@@ -5722,11 +6126,7 @@ export default function App() {
       const steppedFirst = runHistoryStep(direction, false);
       if (!steppedFirst) return;
 
-      const hasMoreInitial =
-        direction === 'undo'
-          ? (engineRef.current?.canUndo() ?? false)
-          : (engineRef.current?.canRedo() ?? false);
-      if (!hasMoreInitial) return;
+      if (!hasMoreHistoryStep(direction)) return;
 
       const state = historyRepeatRef.current;
       state.direction = direction;
@@ -5734,6 +6134,7 @@ export default function App() {
       state.keyCode = keyCode;
       state.stepsExecuted = 0;
       state.didStepDuringRepeat = false;
+      state.didLayerChangeDuringRepeat = false;
 
       const getNextIntervalMs = (steps: number): number => {
         if (steps <= 4) return 115;
@@ -5752,11 +6153,7 @@ export default function App() {
           }
           cur.stepsExecuted += 1;
           cur.didStepDuringRepeat = true;
-          const hasMore =
-            cur.direction === 'undo'
-              ? (engineRef.current?.canUndo() ?? false)
-              : (engineRef.current?.canRedo() ?? false);
-          if (!hasMore) {
+          if (!hasMoreHistoryStep(cur.direction)) {
             stopHistoryRepeat();
             return;
           }
@@ -5767,7 +6164,7 @@ export default function App() {
       // Initial hold delay separates crisp single-tap from intentional continuous hold
       scheduleTick(360);
     },
-    [runHistoryStep, stopHistoryRepeat]
+    [hasMoreHistoryStep, runHistoryStep, stopHistoryRepeat]
   );
 
   useEffect(() => {
@@ -8223,8 +8620,12 @@ export default function App() {
           selectionCustomLayerIds={selectionCustomLayerIds}
           resolvedSelectionTargetLayerIds={resolvedSelectionTargetLayerIds}
           camera={camera}
-          canUndo={canUndo}
-          canRedo={canRedo}
+          canUndo={transformSession !== null ? true : canUndo}
+          canRedo={
+            transformSession !== null
+              ? transformHistoryCounts.redo > 0
+              : canRedo
+          }
           undoCount={undoCount}
           redoCount={redoCount}
           historyLimit={historyLimit}

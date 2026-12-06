@@ -92,6 +92,30 @@ import {
   computeStampDabsForStep,
 } from './customBrushEngine';
 
+export interface LayerStructureSnapshot {
+  layers: LayerConfig[];
+  activeLayerId: LayerId;
+}
+
+export interface LayerStateDiff {
+  before: LayerStructureSnapshot;
+  after: LayerStructureSnapshot;
+}
+
+export interface HistoryStepResult {
+  applied: boolean;
+  layerState?: LayerStructureSnapshot;
+}
+
+function cloneLayerStructureSnapshot(
+  snapshot: LayerStructureSnapshot
+): LayerStructureSnapshot {
+  return {
+    layers: snapshot.layers.map((l) => ({...l})),
+    activeLayerId: snapshot.activeLayerId,
+  };
+}
+
 interface TileSnapshot {
   layerId: LayerId;
   tx: number;
@@ -102,6 +126,7 @@ interface TileSnapshot {
 
 interface HistoryEntry {
   tiles: Map<string, TileSnapshot>; // key: `${layerId}|${tx}|${ty}`
+  layerState?: LayerStateDiff;
 }
 
 interface OilBristle {
@@ -556,7 +581,7 @@ export class InfiniteCanvasEngine {
   }
 
   private finalizeHistoryEntry(entry: HistoryEntry): void {
-    if (entry.tiles.size === 0) return;
+    if (entry.tiles.size === 0 && !entry.layerState) return;
 
     for (const snap of entry.tiles.values()) {
       const tile = this.layerTiles
@@ -579,7 +604,9 @@ export class InfiniteCanvasEngine {
     }
     this.redoStack = [];
     this.onHistoryChange?.();
-    this.schedulePersist();
+    if (entry.tiles.size > 0) {
+      this.schedulePersist();
+    }
   }
 
   private rollbackHistoryEntry(entry: HistoryEntry): void {
@@ -600,12 +627,63 @@ export class InfiniteCanvasEngine {
     return this.activeStroke !== null;
   }
 
-  public undo(options?: {deferPersist?: boolean}): boolean {
+  public recordLayerStructureChange(
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
+  ): void {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+    const entry: HistoryEntry = {
+      tiles: new Map(),
+      layerState: {
+        before: cloneLayerStructureSnapshot(before),
+        after: cloneLayerStructureSnapshot(after),
+      },
+    };
+    this.strokeCompositeCache = null;
+    this.finalizeHistoryEntry(entry);
+  }
+
+  public deleteLayerWithHistory(
+    layerId: LayerId,
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
+  ): void {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+    if (this.activeGradientSession?.layerId === layerId) {
+      this.activeGradientSession = null;
+    }
+
+    const entry: HistoryEntry = {
+      tiles: new Map(),
+      layerState: {
+        before: cloneLayerStructureSnapshot(before),
+        after: cloneLayerStructureSnapshot(after),
+      },
+    };
+
+    const layerMap = this.layerTiles.get(layerId);
+    if (layerMap && layerMap.size > 0) {
+      for (const key of Array.from(layerMap.keys())) {
+        const {tx, ty} = parseTileLocalKey(key);
+        this.snapshotTileForHistory(entry, layerId, tx, ty);
+        layerMap.delete(key);
+      }
+    }
+    this.layerTiles.delete(layerId);
+    this.strokeCompositeCache = null;
+    this.finalizeHistoryEntry(entry);
+  }
+
+  public undo(options?: {deferPersist?: boolean}): HistoryStepResult {
     if (this.activeStroke) {
       this.endStroke();
     }
     const entry = this.undoStack.pop();
-    if (!entry) return false;
+    if (!entry) return {applied: false};
 
     for (const snap of entry.tiles.values()) {
       const layerMap = this.ensureLayerMap(snap.layerId);
@@ -620,23 +698,32 @@ export class InfiniteCanvasEngine {
       this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
     }
 
+    if (entry.layerState || entry.tiles.size > 0) {
+      this.strokeCompositeCache = null;
+    }
+
     this.redoStack.push(entry);
     if (this.redoStack.length > this.historyLimit) {
       this.redoStack.splice(0, this.redoStack.length - this.historyLimit);
     }
     this.onHistoryChange?.();
-    if (!options?.deferPersist) {
+    if (!options?.deferPersist && entry.tiles.size > 0) {
       this.schedulePersist();
     }
-    return true;
+    return {
+      applied: true,
+      layerState: entry.layerState
+        ? cloneLayerStructureSnapshot(entry.layerState.before)
+        : undefined,
+    };
   }
 
-  public redo(options?: {deferPersist?: boolean}): boolean {
+  public redo(options?: {deferPersist?: boolean}): HistoryStepResult {
     if (this.activeStroke) {
       this.endStroke();
     }
     const entry = this.redoStack.pop();
-    if (!entry) return false;
+    if (!entry) return {applied: false};
 
     for (const snap of entry.tiles.values()) {
       const layerMap = this.ensureLayerMap(snap.layerId);
@@ -651,15 +738,24 @@ export class InfiniteCanvasEngine {
       this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
     }
 
+    if (entry.layerState || entry.tiles.size > 0) {
+      this.strokeCompositeCache = null;
+    }
+
     this.undoStack.push(entry);
     if (this.undoStack.length > this.historyLimit) {
       this.undoStack.splice(0, this.undoStack.length - this.historyLimit);
     }
     this.onHistoryChange?.();
-    if (!options?.deferPersist) {
+    if (!options?.deferPersist && entry.tiles.size > 0) {
       this.schedulePersist();
     }
-    return true;
+    return {
+      applied: true,
+      layerState: entry.layerState
+        ? cloneLayerStructureSnapshot(entry.layerState.after)
+        : undefined,
+    };
   }
 
   public clearLayer(layerId: LayerId): void {
@@ -5422,52 +5518,64 @@ export class InfiniteCanvasEngine {
   }
 
   /**
-   * Merge upperLayerId down onto lowerLayerId (respecting upperOpacity) and clear upperLayerId.
+   * Merge upperLayerId down onto lowerLayerId (respecting upperOpacity),
+   * remove upperLayerId tiles, and record tile + layer structure changes as 1 atomic Undo step.
    */
-  public mergeLayerDown(
+  public mergeLayerDownWithHistory(
     upperLayerId: LayerId,
     lowerLayerId: LayerId,
-    upperOpacity: number
+    upperOpacity: number,
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
   ): boolean {
     if (upperLayerId === lowerLayerId) return false;
     if (this.activeStroke) {
       this.endStroke();
     }
+    if (this.activeGradientSession?.layerId === upperLayerId) {
+      this.activeGradientSession = null;
+    }
+
+    const entry: HistoryEntry = {
+      tiles: new Map(),
+      layerState: {
+        before: cloneLayerStructureSnapshot(before),
+        after: cloneLayerStructureSnapshot(after),
+      },
+    };
+
     const upperMap = this.layerTiles.get(upperLayerId);
-    if (!upperMap || upperMap.size === 0) {
-      return true;
-    }
+    if (upperMap && upperMap.size > 0) {
+      const alpha = clamp(upperOpacity, 0, 1);
 
-    const entry: HistoryEntry = {tiles: new Map()};
-    const alpha = clamp(upperOpacity, 0, 1);
+      for (const [localKey, upperCanvas] of Array.from(upperMap.entries())) {
+        const [txStr, tyStr] = localKey.split(',');
+        const tx = Number(txStr);
+        const ty = Number(tyStr);
+        if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
 
-    for (const [localKey, upperCanvas] of upperMap.entries()) {
-      const [txStr, tyStr] = localKey.split(',');
-      const tx = Number(txStr);
-      const ty = Number(tyStr);
-      if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+        this.snapshotTileForHistory(entry, lowerLayerId, tx, ty);
+        this.snapshotTileForHistory(entry, upperLayerId, tx, ty);
 
-      this.snapshotTileForHistory(entry, lowerLayerId, tx, ty);
-      this.snapshotTileForHistory(entry, upperLayerId, tx, ty);
-
-      if (alpha > 0) {
-        const lowerTile = this.getOrCreateTile(lowerLayerId, tx, ty);
-        const lCtx = lowerTile.getContext('2d', {willReadFrequently: true});
-        if (lCtx) {
-          lCtx.save();
-          lCtx.globalAlpha = alpha;
-          lCtx.globalCompositeOperation = 'source-over';
-          lCtx.drawImage(upperCanvas, 0, 0);
-          lCtx.restore();
+        if (alpha > 0) {
+          const lowerTile = this.getOrCreateTile(lowerLayerId, tx, ty);
+          const lCtx = lowerTile.getContext('2d', {willReadFrequently: true});
+          if (lCtx) {
+            lCtx.save();
+            lCtx.globalAlpha = alpha;
+            lCtx.globalCompositeOperation = 'source-over';
+            lCtx.drawImage(upperCanvas, 0, 0);
+            lCtx.restore();
+          }
         }
-      }
 
-      const uCtx = upperCanvas.getContext('2d', {willReadFrequently: true});
-      uCtx?.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+        upperMap.delete(localKey);
+      }
     }
 
-    this.finalizeHistoryEntry(entry);
+    this.layerTiles.delete(upperLayerId);
     this.strokeCompositeCache = null;
+    this.finalizeHistoryEntry(entry);
     return true;
   }
 
