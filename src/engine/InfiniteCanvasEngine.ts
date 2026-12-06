@@ -1868,10 +1868,14 @@ export class InfiniteCanvasEngine {
     totalDist: number
   ): number {
     if (!settings.taperEnabled || settings.taperStrength <= 0.01) return 1;
-    const taperLen = Math.max(
-      7,
-      settings.size * (1.5 + settings.taperStrength * 3.4)
-    );
+    // Saturate taper ramp length at larger brush sizes so 20..500px strokes reach
+    // their full configured width rapidly instead of staying pinched for hundreds of px.
+    const rawLen = settings.size * (1.35 + settings.taperStrength * 2.8);
+    const maxTaperLen =
+      28 +
+      Math.sqrt(Math.max(1, settings.size)) *
+        (7 + settings.taperStrength * 11);
+    const taperLen = Math.max(6, Math.min(rawLen, maxTaperLen));
     if (totalDist >= taperLen) return 1;
     const p = clamp(totalDist / taperLen, 0, 1);
     const smooth = p * p * (3 - 2 * p);
@@ -2290,21 +2294,21 @@ export class InfiniteCanvasEngine {
       stepDist = clamp(
         baseRadius * pencilRatio * tiltBoost,
         pencilMin,
-        3.8 * zoomOutSoftBoost
+        Math.max(3.8 * zoomOutSoftBoost, baseRadius * 0.28)
       );
     } else if (stroke.tool === 'pen' && stroke.settings.penVariant === 'ink') {
       // Variable-width capsules form a continuous solid hull (zero gaps at any zoom),
-      // so zoomed-out strokes can use wider chord steps with identical visual smoothness.
+      // so zoomed-out and large brushes can use wider chord steps with identical visual smoothness.
       stepDist = clamp(
         baseRadius * 0.28 * Math.min(zoomOutBoost, 2.2),
         0.35 * zoomInv * zoomOutBoost,
-        2.8 * zoomOutBoost
+        Math.max(2.8 * zoomOutBoost, baseRadius * 0.24)
       );
     } else if (stroke.tool === 'eraser') {
       stepDist = clamp(
         baseRadius * 0.28 * Math.min(zoomOutBoost, 2.2),
         0.45 * zoomInv * zoomOutBoost,
-        3.2 * zoomOutBoost
+        Math.max(3.2 * zoomOutBoost, baseRadius * 0.26)
       );
     } else if (stroke.tool === 'watercolor') {
       stepDist = Math.max(
@@ -2315,7 +2319,7 @@ export class InfiniteCanvasEngine {
       stepDist = clamp(
         baseRadius * Math.min(0.42, 0.25 * zoomOutSoftBoost),
         1.2 * zoomOutSoftBoost,
-        4.2 * zoomOutSoftBoost
+        Math.max(4.2 * zoomOutSoftBoost, baseRadius * 0.24)
       );
     } else if (stroke.tool === 'spray') {
       const baseAirStep =
@@ -3239,18 +3243,23 @@ export class InfiniteCanvasEngine {
       stroke.settings.taperEnabled && stroke.settings.taperStrength > 0.01;
 
     // On fast flicks with taper enabled, add a crisp micro-flick tail along the exit vector
+    const flickThreshold = Math.min(stroke.settings.size * 0.75, 48);
     if (
       taperOn &&
       stroke.lastSpeedScreenPxPerSec > 260 &&
-      stroke.totalDist > stroke.settings.size * 0.75
+      stroke.totalDist > flickThreshold
     ) {
+      const maxFlick = Math.min(
+        Math.max(4, stroke.settings.size * 1.4),
+        32 + Math.sqrt(Math.max(1, stroke.settings.size)) * 8
+      );
       const flickBoost = clamp(
         ((stroke.lastSpeedScreenPxPerSec - 260) / 1400) *
-          stroke.settings.size *
+          Math.min(stroke.settings.size, 80) *
           1.25 *
           stroke.settings.taperStrength,
         0,
-        Math.max(4, stroke.settings.size * 1.4)
+        maxFlick
       );
       targetEnd = {
         x: targetEnd.x + stroke.lastDirection.x * flickBoost,

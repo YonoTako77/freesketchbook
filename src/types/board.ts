@@ -577,6 +577,41 @@ export function createNewBoard(
   };
 }
 
+export const MIN_BRUSH_SIZE = 1;
+export const MAX_BRUSH_SIZE = 500;
+export const BRUSH_SIZE_SLIDER_MAX = 2000;
+export const BRUSH_QUICK_SIZE_PRESETS = [3, 10, 25, 60, 150, 350] as const;
+
+/**
+ * Nonlinear cubic slider curve (0..2000 <-> 1..500px):
+ * - First 25% of track covers 1..9px for effortless thin-line precision on touchscreens
+ * - 25%..50% covers 9..63px for everyday lining & sketching
+ * - 50%..100% covers 63..500px for 350dpi washes, airbrush, and broad erasing
+ */
+export function brushSizeToSliderPos(size: number): number {
+  const clamped = Math.max(MIN_BRUSH_SIZE, Math.min(MAX_BRUSH_SIZE, size));
+  const norm = (clamped - MIN_BRUSH_SIZE) / (MAX_BRUSH_SIZE - MIN_BRUSH_SIZE);
+  return Math.round(Math.cbrt(norm) * BRUSH_SIZE_SLIDER_MAX);
+}
+
+export function sliderPosToBrushSize(pos: number): number {
+  const clampedPos = Math.max(0, Math.min(BRUSH_SIZE_SLIDER_MAX, pos));
+  const u = clampedPos / BRUSH_SIZE_SLIDER_MAX;
+  const raw = MIN_BRUSH_SIZE + (MAX_BRUSH_SIZE - MIN_BRUSH_SIZE) * u * u * u;
+  return Math.max(MIN_BRUSH_SIZE, Math.min(MAX_BRUSH_SIZE, Math.round(raw)));
+}
+
+/**
+ * Smooth perceptual preview dot diameter (px) that keeps visibly growing
+ * all the way up to 500px without saturating prematurely at 45px.
+ */
+export function brushSizeToPreviewDotPx(size: number, maxDotPx = 28): number {
+  const clamped = Math.max(MIN_BRUSH_SIZE, Math.min(MAX_BRUSH_SIZE, size));
+  const norm = (clamped - MIN_BRUSH_SIZE) / (MAX_BRUSH_SIZE - MIN_BRUSH_SIZE);
+  const minDotPx = 4;
+  return Number((minDotPx + Math.cbrt(norm) * (maxDotPx - minDotPx)).toFixed(1));
+}
+
 export const DEFAULT_TOOL_SIZES: Record<ToolType, number> = {
   pen: 4,
   watercolor: 28,
@@ -748,7 +783,7 @@ export function resolveToolBrushProfileMap(
         : def.pencilHardness;
 
     out[key] = {
-      size: Math.round(clampNum(src.size, 1, 120, def.size)),
+      size: Math.round(clampNum(src.size, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE, def.size)),
       opacity: clampNum(src.opacity, 0.05, 1, def.opacity),
       smoothing: Math.round(clampNum(src.smoothing, 0, 100, def.smoothing)),
       pressureEnabled:

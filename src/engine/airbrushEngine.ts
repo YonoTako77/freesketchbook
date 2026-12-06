@@ -100,14 +100,16 @@ export function computeAirbrushDabAlpha(
  * Computes dense arc-length dab spacing for silky, bead-free airbrush paint strokes.
  */
 export function computeAirbrushPaintStepDist(radius: number): number {
-  return clamp(radius * 0.14, 0.9, 4.5);
+  const maxStep = Math.max(4.5, radius * 0.16);
+  return clamp(radius * 0.14, 0.9, maxStep);
 }
 
 /**
  * Computes balanced dab spacing for smooth, 60fps cross-tile Gaussian blur strokes.
  */
 export function computeAirbrushBlurStepDist(radius: number): number {
-  return clamp(radius * 0.26, 1.5, 8.5);
+  const maxStep = Math.max(8.5, radius * 0.26);
+  return clamp(radius * 0.26, 1.5, maxStep);
 }
 
 /**

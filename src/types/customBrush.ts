@@ -1,5 +1,7 @@
 import {
   BrushSettings,
+  MAX_BRUSH_SIZE,
+  MIN_BRUSH_SIZE,
   PencilHardness,
   ToolType,
 } from './board';
@@ -84,7 +86,7 @@ export interface CustomBrushRecord {
   sortOrder: number;
 
   // Common stroke dynamics
-  size: number; // 1..160 world px
+  size: number; // 1..500 world px
   opacity: number; // 0.05..1
   smoothing: number; // 0..100
   pressureEnabled: boolean;
@@ -494,7 +496,7 @@ export function sanitizeCustomBrushRecord(
     createdAt: clampNum(rec.createdAt, 0, now + 86_400_000 * 365, now),
     updatedAt: clampNum(rec.updatedAt, 0, now + 86_400_000 * 365, now),
     sortOrder: clampNum(rec.sortOrder, -1e15, 1e15, now + fallbackIndex),
-    size: Math.round(clampNum(rec.size, 1, 160, base.size)),
+    size: Math.round(clampNum(rec.size, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE, base.size)),
     opacity: clampNum(rec.opacity, 0.05, 1, base.opacity),
     smoothing: Math.round(clampNum(rec.smoothing, 0, 100, base.smoothing)),
     pressureEnabled:

@@ -22,11 +22,14 @@ import {
   GlobalPressureSettings,
   LayerConfig,
   LayerId,
+  MAX_BRUSH_SIZE,
+  MIN_BRUSH_SIZE,
   MIN_LAYERS,
   RulerSettings,
   SelectionLayerScope,
   ToolBrushProfileMap,
   ToolType,
+  brushSizeToPreviewDotPx,
   createDefaultCamera,
   createDefaultRulerSettings,
   createDefaultToolBrushProfiles,
@@ -931,6 +934,54 @@ export default function App() {
     },
     []
   );
+
+  // Live actual-size brush preview circle centered on canvas while adjusting size slider
+  const [isPreviewingBrushSize, setIsPreviewingBrushSize] = useState(false);
+  const brushSizePreviewTimerRef = useRef<number | null>(null);
+  const handleBrushSizePreviewChange = useCallback(
+    (mode: boolean | 'pulse') => {
+      if (brushSizePreviewTimerRef.current !== null) {
+        window.clearTimeout(brushSizePreviewTimerRef.current);
+        brushSizePreviewTimerRef.current = null;
+      }
+      if (mode === 'pulse') {
+        setIsPreviewingBrushSize(true);
+        brushSizePreviewTimerRef.current = window.setTimeout(() => {
+          brushSizePreviewTimerRef.current = null;
+          setIsPreviewingBrushSize(false);
+        }, 650);
+        return;
+      }
+      setIsPreviewingBrushSize(mode);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (brushSizePreviewTimerRef.current !== null) {
+        window.clearTimeout(brushSizePreviewTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isPreviewingBrushSize) return;
+    const handleRelease = () => {
+      // Only dismiss on global pointer release when dragging (not during a timed preset pulse)
+      if (brushSizePreviewTimerRef.current === null) {
+        setIsPreviewingBrushSize(false);
+      }
+    };
+    window.addEventListener('pointerup', handleRelease, true);
+    window.addEventListener('pointercancel', handleRelease, true);
+    window.addEventListener('blur', handleRelease);
+    return () => {
+      window.removeEventListener('pointerup', handleRelease, true);
+      window.removeEventListener('pointercancel', handleRelease, true);
+      window.removeEventListener('blur', handleRelease);
+    };
+  }, [isPreviewingBrushSize]);
 
   // React to dynamic touch/coarse-pointer environment changes
   useEffect(() => {
@@ -5876,15 +5927,27 @@ export default function App() {
                 ? 2
                 : prev.size < 60
                   ? 4
-                  : 6
+                  : prev.size < 120
+                    ? 8
+                    : prev.size < 240
+                      ? 16
+                      : 25
             : prev.size <= 10
               ? 1
               : prev.size <= 24
                 ? 2
                 : prev.size <= 60
                   ? 4
-                  : 6;
-        const nextSize = clamp(prev.size + direction * step, 1, 120);
+                  : prev.size <= 120
+                    ? 8
+                    : prev.size <= 240
+                      ? 16
+                      : 25;
+        const nextSize = clamp(
+          prev.size + direction * step,
+          MIN_BRUSH_SIZE,
+          MAX_BRUSH_SIZE
+        );
         const next = {...prev, size: nextSize};
         brushSettingsRef.current = next;
         const activeCustomId = activeCustomBrushIdRef.current;
@@ -8755,6 +8818,7 @@ export default function App() {
             setActivePopover(null);
           }}
           onUpdateBrushSettings={handleUpdateBrushSettings}
+          onBrushSizePreviewChange={handleBrushSizePreviewChange}
           onUpdateGradientSettings={handleUpdateGradientSettings}
           onSaveCustomGradientPreset={handleSaveCustomGradientPreset}
           onDeleteCustomGradientPreset={handleDeleteCustomGradientPreset}
@@ -8961,6 +9025,56 @@ export default function App() {
         />
       )}
 
+      {/* Live Actual-Size Brush Preview Circle (while adjusting brush size slider / presets) */}
+      {isPreviewingBrushSize &&
+        isSizedBrushTool(activeTool) &&
+        !isOverlayBlocking &&
+        !transformSession &&
+        (() => {
+          const rawDiameter =
+            brushSettings.size *
+            camera.zoom *
+            getBrushCursorDiameterScale(activeTool);
+          const maxVisualDiameter = Math.max(
+            120,
+            Math.min(viewport.vw, viewport.vh) * 0.84
+          );
+          const displayDiameter = clamp(rawDiameter, 3, maxVisualDiameter);
+          const isEraserPreview = activeTool === 'eraser';
+          const isBlurPreview =
+            activeTool === 'spray' &&
+            brushSettings.airbrushMode === 'blur' &&
+            !activeCustomBrushId;
+          return (
+            <div
+              aria-hidden="true"
+              className="fixed inset-0 z-40 pointer-events-none flex items-center justify-center"
+            >
+              <div className="relative flex flex-col items-center justify-center">
+                <div
+                  className="rounded-full"
+                  style={{
+                    width: `${displayDiameter}px`,
+                    height: `${displayDiameter}px`,
+                    border: '1.5px solid rgba(24, 24, 27, 0.85)',
+                    boxShadow:
+                      '0 0 0 1.5px rgba(255, 255, 255, 0.9), inset 0 0 0 1px rgba(255, 255, 255, 0.75)',
+                    backgroundColor: isEraserPreview
+                      ? 'rgba(244, 244, 245, 0.28)'
+                      : isBlurPreview
+                        ? 'rgba(39, 39, 42, 0.12)'
+                        : `${brushSettings.color}1c`,
+                  }}
+                />
+                <div className="mt-2.5 rounded-lg bg-zinc-900/90 text-white px-2.5 py-1 text-[11px] font-mono tabular-nums shadow-md">
+                  {brushSettings.size}px
+                  {rawDiameter > maxVisualDiameter ? ' (画面外大)' : ''}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
       {/* Transient Brush Size HUD (Keyboard Shortcut Feedback) */}
       {brushSizeHud && !toastState && (
         <div
@@ -8979,8 +9093,8 @@ export default function App() {
           <span
             className="inline-block rounded-full border border-white/70 shrink-0"
             style={{
-              width: `${Math.min(24, Math.max(4, brushSizeHud.size * 0.42))}px`,
-              height: `${Math.min(24, Math.max(4, brushSizeHud.size * 0.42))}px`,
+              width: `${brushSizeToPreviewDotPx(brushSizeHud.size, 26)}px`,
+              height: `${brushSizeToPreviewDotPx(brushSizeHud.size, 26)}px`,
               backgroundColor: brushSizeHud.isEraser
                 ? '#f4f4f5'
                 : brushSizeHud.color,

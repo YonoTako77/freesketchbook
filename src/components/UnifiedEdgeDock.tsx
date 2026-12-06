@@ -48,6 +48,8 @@ import {
 } from 'lucide-react';
 import {
   AirbrushMode,
+  BRUSH_QUICK_SIZE_PRESETS,
+  BRUSH_SIZE_SLIDER_MAX,
   BoardGridSettings,
   BoardRecord,
   BrushSettings,
@@ -60,9 +62,14 @@ import {
   GlobalPressureSettings,
   HISTORY_LIMIT_PRESETS,
   LayerId,
+  MAX_BRUSH_SIZE,
   MAX_HISTORY_LIMIT,
+  MIN_BRUSH_SIZE,
   MIN_HISTORY_LIMIT,
   PRESET_SWATCHES,
+  brushSizeToPreviewDotPx,
+  brushSizeToSliderPos,
+  sliderPosToBrushSize,
   PenVariant,
   RulerSettings,
   RulerType,
@@ -177,6 +184,7 @@ interface UnifiedEdgeDockProps {
   onSelectDockFolder: (folderId: string) => void;
   onOpenBrushStudio: (mode?: 'editor' | 'organize' | 'import') => void;
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
+  onBrushSizePreviewChange?: (active: boolean | 'pulse') => void;
   onUpdateGradientSettings: (patch: Partial<GradientSettings>) => void;
   onSaveCustomGradientPreset: (name: string) => void;
   onDeleteCustomGradientPreset: (presetId: string) => void;
@@ -479,6 +487,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onSelectDockFolder,
   onOpenBrushStudio,
   onUpdateBrushSettings,
+  onBrushSizePreviewChange,
   onUpdateGradientSettings,
   onSaveCustomGradientPreset,
   onDeleteCustomGradientPreset,
@@ -1740,38 +1749,79 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                       <span className="text-zinc-600 font-medium">サイズ</span>
                       <div className="flex items-center gap-2">
                         <span
-                          className="inline-block rounded-full border border-zinc-300"
-                          style={{
-                            width: `${Math.min(20, Math.max(4, brushSettings.size * 0.45))}px`,
-                            height: `${Math.min(20, Math.max(4, brushSettings.size * 0.45))}px`,
-                            ...(isAirbrushBlur
-                              ? {
-                                  backgroundImage:
-                                    'radial-gradient(circle, rgba(39,39,42,0.55) 0%, rgba(39,39,42,0.08) 72%, transparent 100%)',
-                                }
-                              : {
-                                  backgroundColor: isEraser
-                                    ? '#f4f4f5'
-                                    : brushSettings.color,
-                                }),
-                          }}
-                        />
-                        <span className="font-mono tabular-nums text-zinc-900 font-medium">
+                          className="inline-flex items-center justify-center w-7 h-7 shrink-0"
+                          aria-hidden="true"
+                        >
+                          <span
+                            className="inline-block rounded-full border border-zinc-300 transition-[width,height] duration-75"
+                            style={{
+                              width: `${brushSizeToPreviewDotPx(brushSettings.size, 26)}px`,
+                              height: `${brushSizeToPreviewDotPx(brushSettings.size, 26)}px`,
+                              ...(isAirbrushBlur
+                                ? {
+                                    backgroundImage:
+                                      'radial-gradient(circle, rgba(39,39,42,0.55) 0%, rgba(39,39,42,0.08) 72%, transparent 100%)',
+                                  }
+                                : {
+                                    backgroundColor: isEraser
+                                      ? '#f4f4f5'
+                                      : brushSettings.color,
+                                  }),
+                            }}
+                          />
+                        </span>
+                        <span className="font-mono tabular-nums text-zinc-900 font-medium min-w-[44px] text-right">
                           {brushSettings.size}px
                         </span>
                       </div>
                     </div>
                     <input
                       type="range"
-                      min={1}
-                      max={120}
-                      value={brushSettings.size}
-                      onChange={(e) =>
-                        onUpdateBrushSettings({size: Number(e.target.value)})
-                      }
+                      min={0}
+                      max={BRUSH_SIZE_SLIDER_MAX}
+                      step={1}
+                      value={brushSizeToSliderPos(brushSettings.size)}
+                      onPointerDown={() => onBrushSizePreviewChange?.(true)}
+                      onPointerUp={() => onBrushSizePreviewChange?.(false)}
+                      onPointerCancel={() => onBrushSizePreviewChange?.(false)}
+                      onBlur={() => onBrushSizePreviewChange?.(false)}
+                      onChange={(e) => {
+                        const nextSize = sliderPosToBrushSize(
+                          Number(e.target.value)
+                        );
+                        onUpdateBrushSettings({size: nextSize});
+                        onBrushSizePreviewChange?.(true);
+                      }}
                       className="studio-slider w-full"
                       aria-label="ブラシサイズ"
+                      aria-valuemin={MIN_BRUSH_SIZE}
+                      aria-valuemax={MAX_BRUSH_SIZE}
+                      aria-valuenow={brushSettings.size}
+                      aria-valuetext={`${brushSettings.size}px`}
                     />
+                    <div className="mt-2 grid grid-cols-6 gap-1">
+                      {BRUSH_QUICK_SIZE_PRESETS.map((presetPx) => {
+                        const active = brushSettings.size === presetPx;
+                        return (
+                          <button
+                            key={presetPx}
+                            type="button"
+                            onClick={() => {
+                              onUpdateBrushSettings({size: presetPx});
+                              onBrushSizePreviewChange?.('pulse');
+                            }}
+                            className={`h-6 rounded-md text-[10px] font-mono tabular-nums transition-colors ${
+                              active
+                                ? 'bg-zinc-900 text-white font-semibold'
+                                : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 hover:text-zinc-900'
+                            }`}
+                            title={`${presetPx}px に設定`}
+                          >
+                            {presetPx}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
 

@@ -24,7 +24,15 @@ import {
   X,
 } from 'lucide-react';
 import {BrushBulkOrganizerPane} from './BrushBulkOrganizerPane';
-import {GlobalPressureSettings, PencilHardness} from '../types/board';
+import {
+  BRUSH_SIZE_SLIDER_MAX,
+  GlobalPressureSettings,
+  MAX_BRUSH_SIZE,
+  MIN_BRUSH_SIZE,
+  PencilHardness,
+  brushSizeToSliderPos,
+  sliderPosToBrushSize,
+} from '../types/board';
 import {
   CUSTOM_BRUSH_CATEGORY_LABELS,
   CUSTOM_BRUSH_ENGINE_META,
@@ -3439,15 +3447,19 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
                         </div>
                         <input
                           type="range"
-                          min={1}
-                          max={160}
-                          value={selectedBrush.size}
+                          min={0}
+                          max={BRUSH_SIZE_SLIDER_MAX}
+                          step={1}
+                          value={brushSizeToSliderPos(selectedBrush.size)}
                           onChange={(e) =>
                             updateSelectedBrush((prev) => ({
                               ...prev,
-                              size: Number(e.target.value),
+                              size: sliderPosToBrushSize(Number(e.target.value)),
                             }))
                           }
+                          aria-valuemin={MIN_BRUSH_SIZE}
+                          aria-valuemax={MAX_BRUSH_SIZE}
+                          aria-valuenow={selectedBrush.size}
                           className="w-full accent-zinc-900"
                         />
                       </div>
