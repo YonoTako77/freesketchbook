@@ -1193,7 +1193,26 @@ export default function App() {
 
   // Persist active page metadata & thumbnail (debounced)
   const boardSaveTimerRef = useRef<number | null>(null);
+  const deferredThumbTimerRef = useRef<number | null>(null);
+  const deferredThumbIdleIdRef = useRef<number | null>(null);
   const dirtyBookDefaultsIdRef = useRef<string | null>(null);
+
+  const cancelDeferredThumbnailUpdate = useCallback(() => {
+    if (deferredThumbTimerRef.current !== null) {
+      window.clearTimeout(deferredThumbTimerRef.current);
+      deferredThumbTimerRef.current = null;
+    }
+    if (deferredThumbIdleIdRef.current !== null) {
+      const cancelIdle = (
+        window as Window & {cancelIdleCallback?: (id: number) => void}
+      ).cancelIdleCallback;
+      if (typeof cancelIdle === 'function') {
+        cancelIdle(deferredThumbIdleIdRef.current);
+      }
+      deferredThumbIdleIdRef.current = null;
+    }
+  }, []);
+
   const persistBoardMetadata = useCallback(
     (board: BoardRecord, updateThumb = false) => {
       const engine = engineRef.current;
@@ -1201,6 +1220,10 @@ export default function App() {
       const book = activeBookRef.current;
       const curPage = activePageRef.current;
       if (!adapter || !book || !curPage || curPage.id !== board.id) return;
+
+      if (updateThumb) {
+        cancelDeferredThumbnailUpdate();
+      }
 
       const now = Date.now();
       let nextThumb = curPage.thumbnailDataUrl;
@@ -1262,8 +1285,61 @@ export default function App() {
         );
       }
     },
-    [isTouchDevice]
+    [cancelDeferredThumbnailUpdate, isTouchDevice]
   );
+
+  const scheduleDeferredThumbnailUpdate = useCallback(
+    (boardId: string) => {
+      cancelDeferredThumbnailUpdate();
+      deferredThumbTimerRef.current = window.setTimeout(() => {
+        deferredThumbTimerRef.current = null;
+        const runUpdate = () => {
+          deferredThumbIdleIdRef.current = null;
+          const latest = activeBoardRef.current;
+          const eng = engineRef.current;
+          if (!latest || latest.id !== boardId || !eng) return;
+          if (
+            interactionRef.current.mode === 'draw' ||
+            eng.hasActiveStroke()
+          ) {
+            scheduleDeferredThumbnailUpdate(boardId);
+            return;
+          }
+          persistBoardMetadata({...latest, camera: cameraRef.current}, true);
+        };
+        const reqIdle = (
+          window as Window & {
+            requestIdleCallback?: (
+              cb: () => void,
+              opts?: {timeout?: number}
+            ) => number;
+          }
+        ).requestIdleCallback;
+        if (typeof reqIdle === 'function') {
+          deferredThumbIdleIdRef.current = reqIdle(runUpdate, {timeout: 2000});
+        } else {
+          runUpdate();
+        }
+      }, 3500);
+    },
+    [cancelDeferredThumbnailUpdate, persistBoardMetadata]
+  );
+
+  const onDirtyChangeHandlerRef = useRef<() => void>(() => {});
+  onDirtyChangeHandlerRef.current = () => {
+    const current = activeBoardRef.current;
+    if (!current) return;
+    // Save lightweight metadata immediately; defer heavy full-page thumbnail
+    // compositing (especially costly on 350dpi pages) until drawing is idle.
+    persistBoardMetadata({...current, camera: cameraRef.current}, false);
+    scheduleDeferredThumbnailUpdate(current.id);
+  };
+
+  useEffect(() => {
+    return () => {
+      cancelDeferredThumbnailUpdate();
+    };
+  }, [cancelDeferredThumbnailUpdate]);
 
   const scheduleBoardSave = useCallback(
     (board: BoardRecord, updateThumb = false) => {
@@ -1418,13 +1494,7 @@ export default function App() {
         setRedoCount(eng.getRedoCount());
       },
       onDirtyChange: () => {
-        const current = activeBoardRef.current;
-        if (current) {
-          persistBoardMetadata(
-            {...current, camera: cameraRef.current},
-            true
-          );
-        }
+        onDirtyChangeHandlerRef.current();
       },
     });
   }
@@ -7166,6 +7236,7 @@ export default function App() {
     strokeGuideSessionRef.current = guideSession;
     const symmetryTransforms = getActiveSymmetryTransforms(currentRuler);
 
+    cancelDeferredThumbnailUpdate();
     engine.beginStroke(
       activeLayerIdRef.current,
       tool,

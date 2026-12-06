@@ -1602,7 +1602,7 @@ export class InfiniteCanvasEngine {
     bounds: {minX: number; minY: number; maxX: number; maxY: number},
     historyEntry: HistoryEntry | null,
     targetMap: Map<string, HTMLCanvasElement> | null,
-    drawFn: (ctx: CanvasRenderingContext2D) => void,
+    drawFn: (ctx: CanvasRenderingContext2D, tileBounds: WorldBounds) => void,
     ignoreSelectionMask = false
   ): void {
     const activeMask = ignoreSelectionMask ? null : this.selectionMask;
@@ -1632,16 +1632,14 @@ export class InfiniteCanvasEngine {
 
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
-        if (activeMask) {
-          const tileBounds: WorldBounds = {
-            minX: tx * TILE_SIZE,
-            minY: ty * TILE_SIZE,
-            maxX: (tx + 1) * TILE_SIZE,
-            maxY: (ty + 1) * TILE_SIZE,
-          };
-          if (!boundsIntersect(tileBounds, activeMask.bounds)) {
-            continue;
-          }
+        const tileBounds: WorldBounds = {
+          minX: tx * TILE_SIZE,
+          minY: ty * TILE_SIZE,
+          maxX: (tx + 1) * TILE_SIZE,
+          maxY: (ty + 1) * TILE_SIZE,
+        };
+        if (activeMask && !boundsIntersect(tileBounds, activeMask.bounds)) {
+          continue;
         }
 
         let tile: HTMLCanvasElement;
@@ -1673,7 +1671,7 @@ export class InfiniteCanvasEngine {
         if (activeMask) {
           this.applyPolygonClip(ctx, activeMask.worldPoints);
         }
-        drawFn(ctx);
+        drawFn(ctx, tileBounds);
         ctx.restore();
       }
     }
@@ -1865,12 +1863,13 @@ export class InfiniteCanvasEngine {
         },
         branch.activeHistory,
         null,
-        (ctx) => {
+        (ctx, tileBounds) => {
           this.pencilRenderer.renderDabBatch(
             ctx,
             settings.color,
             settings.pencilGrain,
-            [dab]
+            [dab],
+            tileBounds
           );
         }
       );
@@ -1910,6 +1909,10 @@ export class InfiniteCanvasEngine {
   ): void {
     if (this.activeStroke) {
       this.endStroke();
+    }
+    if (this.persistTimer !== null) {
+      window.clearTimeout(this.persistTimer);
+      this.persistTimer = null;
     }
     this.invalidateCompositeCache();
 
@@ -2387,12 +2390,13 @@ export class InfiniteCanvasEngine {
         {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
         stroke.activeHistory,
         null,
-        (ctx) => {
+        (ctx, tileBounds) => {
           this.pencilRenderer.renderDabBatch(
             ctx,
             stroke.settings.color,
             stroke.settings.pencilGrain,
-            pencilBatch
+            pencilBatch,
+            tileBounds
           );
         }
       );
@@ -3106,6 +3110,9 @@ export class InfiniteCanvasEngine {
 
     this.invalidateCompositeCache();
     this.finalizeHistoryEntry(stroke.activeHistory);
+    if (this.dirtyTileKeys.size > 0 && this.persistTimer === null) {
+      this.schedulePersist();
+    }
   }
 
   public abortStroke(): void {
@@ -3115,6 +3122,9 @@ export class InfiniteCanvasEngine {
     this.activeStroke = null;
     this.activeMirrorStrokes = [];
     this.invalidateCompositeCache();
+    if (this.dirtyTileKeys.size > 0 && this.persistTimer === null) {
+      this.schedulePersist();
+    }
   }
 
   /**
@@ -5788,14 +5798,21 @@ export class InfiniteCanvasEngine {
     }
     this.persistTimer = window.setTimeout(() => {
       this.persistTimer = null;
-      void this.flushDirtyTiles();
-    }, 450);
+      if (this.activeStroke) {
+        this.schedulePersist();
+        return;
+      }
+      void this.flushDirtyTiles({background: true});
+    }, 1400);
   }
 
-  public async flushDirtyTiles(): Promise<void> {
+  public async flushDirtyTiles(options?: {
+    background?: boolean;
+  }): Promise<void> {
     const targetBoardId = this.boardId;
     if (!targetBoardId || this.dirtyTileKeys.size === 0) return;
 
+    const isBackground = options?.background === true;
     const pendingKeys = Array.from(this.dirtyTileKeys);
     this.dirtyTileKeys.clear();
 
@@ -5806,6 +5823,7 @@ export class InfiniteCanvasEngine {
     // Snapshot tile references synchronously before async blob encoding so
     // a board/page switch mid-flush can never mis-key or drop another page's tiles.
     const snapshotJobs: Array<{
+      compositeKey: string;
       layerId: LayerId;
       tx: number;
       ty: number;
@@ -5828,10 +5846,27 @@ export class InfiniteCanvasEngine {
         continue;
       }
 
-      snapshotJobs.push({layerId, tx, ty, dbKey, tile});
+      snapshotJobs.push({compositeKey: composite, layerId, tx, ty, dbKey, tile});
     }
 
-    for (const job of snapshotJobs) {
+    let interruptedByStroke = false;
+    for (let i = 0; i < snapshotJobs.length; i++) {
+      // If the user started drawing again during a background flush, yield remaining
+      // PNG encodings back to the dirty queue so the new stroke stays responsive.
+      if (
+        isBackground &&
+        (this.activeStroke !== null || this.boardId !== targetBoardId)
+      ) {
+        if (this.boardId === targetBoardId) {
+          for (let r = i; r < snapshotJobs.length; r++) {
+            this.dirtyTileKeys.add(snapshotJobs[r].compositeKey);
+          }
+          interruptedByStroke = true;
+        }
+        break;
+      }
+
+      const job = snapshotJobs[i];
       const blob = await canvasToBlob(job.tile, 'image/png');
       if (blob) {
         toSave.push({
@@ -5844,13 +5879,24 @@ export class InfiniteCanvasEngine {
           updatedAt: now,
         });
       }
+
+      // Gently yield every 2 PNG encodings during background flushes on high-DPI pages
+      if (isBackground && (i + 1) % 2 === 0 && i + 1 < snapshotJobs.length) {
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 0);
+        });
+      }
     }
 
-    if (this.tileStorageBridge) {
+    if (this.tileStorageBridge && (toSave.length > 0 || toDelete.length > 0)) {
       await this.tileStorageBridge.saveTilesBatch(toSave, toDelete);
     }
     if (this.boardId === targetBoardId) {
-      this.onDirtyChange?.();
+      if (interruptedByStroke) {
+        this.schedulePersist();
+      } else {
+        this.onDirtyChange?.();
+      }
     }
   }
 }

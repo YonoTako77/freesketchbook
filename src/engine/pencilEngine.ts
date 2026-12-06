@@ -348,13 +348,14 @@ export class PencilGraphiteRenderer {
   /** Reusable dab scratch canvas for compositing core mask with world-locked paper tooth */
   private dabScratch: HTMLCanvasElement;
   private dabScratchCtx: CanvasRenderingContext2D;
+  private patternCache = new WeakMap<HTMLCanvasElement, CanvasPattern | null>();
 
   constructor() {
     this.heightmap = generateSeamlessPaperHeightmap();
     this.coreMask = createGraphiteCoreMask();
     this.dabScratch = document.createElement('canvas');
-    this.dabScratch.width = 160;
-    this.dabScratch.height = 160;
+    this.dabScratch.width = 256;
+    this.dabScratch.height = 256;
     this.dabScratchCtx = this.dabScratch.getContext('2d')!;
   }
 
@@ -433,6 +434,132 @@ export class PencilGraphiteRenderer {
     return c;
   }
 
+  private getPaperToothPattern(
+    color: string,
+    grainBucket: number,
+    biteBucket: number
+  ): CanvasPattern | null {
+    const tile = this.getPaperToothTile(color, grainBucket, biteBucket);
+    const cached = this.patternCache.get(tile);
+    if (cached !== undefined) return cached;
+    const pattern = this.dabScratchCtx.createPattern(tile, 'repeat');
+    this.patternCache.set(tile, pattern);
+    return pattern;
+  }
+
+  private ensureScratchSize(reqW: number, reqH: number): void {
+    if (reqW <= this.dabScratch.width && reqH <= this.dabScratch.height) {
+      return;
+    }
+    const nextW = Math.max(this.dabScratch.width, Math.ceil(reqW / 64) * 64);
+    const nextH = Math.max(this.dabScratch.height, Math.ceil(reqH / 64) * 64);
+    this.dabScratch.width = nextW;
+    this.dabScratch.height = nextH;
+  }
+
+  private flushGrainRun(
+    ctx: CanvasRenderingContext2D,
+    color: string,
+    grainBucket: number,
+    biteBucket: number,
+    dabs: readonly PencilDabSample[],
+    indices: readonly number[],
+    runMinX: number,
+    runMinY: number,
+    runMaxX: number,
+    runMaxY: number,
+    tileBounds?: {minX: number; minY: number; maxX: number; maxY: number}
+  ): void {
+    if (indices.length === 0) return;
+
+    const clipMinX = tileBounds
+      ? Math.max(Math.floor(runMinX), Math.floor(tileBounds.minX))
+      : Math.floor(runMinX);
+    const clipMinY = tileBounds
+      ? Math.max(Math.floor(runMinY), Math.floor(tileBounds.minY))
+      : Math.floor(runMinY);
+    const clipMaxX = tileBounds
+      ? Math.min(Math.ceil(runMaxX), Math.ceil(tileBounds.maxX))
+      : Math.ceil(runMaxX);
+    const clipMaxY = tileBounds
+      ? Math.min(Math.ceil(runMaxY), Math.ceil(tileBounds.maxY))
+      : Math.ceil(runMaxY);
+
+    const boxW = clipMaxX - clipMinX;
+    const boxH = clipMaxY - clipMinY;
+    if (boxW <= 0 || boxH <= 0) return;
+
+    this.ensureScratchSize(boxW, boxH);
+    const sCtx = this.dabScratchCtx;
+
+    sCtx.setTransform(1, 0, 0, 1, 0, 0);
+    sCtx.globalCompositeOperation = 'source-over';
+    sCtx.globalAlpha = 1;
+    sCtx.clearRect(0, 0, boxW, boxH);
+
+    // Step 1: Accumulate all dab masks in this run onto the local scratch region
+    for (let k = 0; k < indices.length; k++) {
+      const dab = dabs[indices[k]];
+      sCtx.globalAlpha = dab.dabAlpha;
+      const localX = dab.x - clipMinX;
+      const localY = dab.y - clipMinY;
+      if (dab.majorR > dab.minorR * 1.03) {
+        sCtx.save();
+        sCtx.translate(localX, localY);
+        sCtx.rotate(dab.angle);
+        sCtx.drawImage(
+          this.coreMask,
+          -dab.majorR,
+          -dab.minorR,
+          dab.majorR * 2,
+          dab.minorR * 2
+        );
+        sCtx.restore();
+      } else {
+        sCtx.drawImage(
+          this.coreMask,
+          localX - dab.majorR,
+          localY - dab.minorR,
+          dab.majorR * 2,
+          dab.minorR * 2
+        );
+      }
+    }
+
+    // Step 2: Intersect the entire accumulated run ONCE with the world-locked paper tooth pattern
+    const pattern = this.getPaperToothPattern(color, grainBucket, biteBucket);
+    sCtx.globalAlpha = 1;
+    sCtx.globalCompositeOperation = 'source-in';
+    if (pattern) {
+      const ox =
+        -(((clipMinX % PAPER_TILE_SIZE) + PAPER_TILE_SIZE) % PAPER_TILE_SIZE);
+      const oy =
+        -(((clipMinY % PAPER_TILE_SIZE) + PAPER_TILE_SIZE) % PAPER_TILE_SIZE);
+      sCtx.save();
+      sCtx.translate(ox, oy);
+      sCtx.fillStyle = pattern;
+      sCtx.fillRect(-ox, -oy, boxW, boxH);
+      sCtx.restore();
+    } else {
+      sCtx.fillStyle = color;
+      sCtx.fillRect(0, 0, boxW, boxH);
+    }
+
+    // Step 3: Blit the textured run ONCE onto the destination tile canvas
+    ctx.globalAlpha = 1;
+    ctx.drawImage(
+      this.dabScratch,
+      0,
+      0,
+      boxW,
+      boxH,
+      clipMinX,
+      clipMinY,
+      boxW,
+      boxH
+    );
+  }
+
   /**
    * Renders a batch of pencil dabs onto a target tile/canvas context already translated
    * into world space. Locks paper tooth strictly to world coordinates so overlapping
@@ -442,7 +569,8 @@ export class PencilGraphiteRenderer {
     ctx: CanvasRenderingContext2D,
     color: string,
     grainStrength: number,
-    dabs: readonly PencilDabSample[]
+    dabs: readonly PencilDabSample[],
+    tileBounds?: {minX: number; minY: number; maxX: number; maxY: number}
   ): void {
     if (dabs.length === 0) return;
 
@@ -454,102 +582,135 @@ export class PencilGraphiteRenderer {
       const tinted = this.getTintedCore(color);
       for (let i = 0; i < dabs.length; i++) {
         const dab = dabs[i];
-        ctx.save();
-        ctx.globalAlpha = dab.dabAlpha;
-        ctx.translate(dab.x, dab.y);
-        if (dab.majorR > dab.minorR * 1.03) {
-          ctx.rotate(dab.angle);
+        const maxR = Math.max(dab.majorR, dab.minorR);
+        if (
+          tileBounds &&
+          (dab.x + maxR < tileBounds.minX ||
+            dab.x - maxR > tileBounds.maxX ||
+            dab.y + maxR < tileBounds.minY ||
+            dab.y - maxR > tileBounds.maxY)
+        ) {
+          continue;
         }
-        ctx.drawImage(
-          tinted,
-          -dab.majorR,
-          -dab.minorR,
-          dab.majorR * 2,
-          dab.minorR * 2
-        );
-        ctx.restore();
+        ctx.globalAlpha = dab.dabAlpha;
+        if (dab.majorR > dab.minorR * 1.03) {
+          ctx.save();
+          ctx.translate(dab.x, dab.y);
+          ctx.rotate(dab.angle);
+          ctx.drawImage(
+            tinted,
+            -dab.majorR,
+            -dab.minorR,
+            dab.majorR * 2,
+            dab.minorR * 2
+          );
+          ctx.restore();
+        } else {
+          ctx.drawImage(
+            tinted,
+            dab.x - dab.majorR,
+            dab.y - dab.minorR,
+            dab.majorR * 2,
+            dab.minorR * 2
+          );
+        }
       }
       return;
     }
 
-    // World-locked paper tooth path:
-    // Composite soft elliptical core mask with world-aligned 128x128 paper tooth tile
-    // on a tiny reusable scratch canvas, then blit into world space at dab.dabAlpha.
-    const sCtx = this.dabScratchCtx;
-    const patterns = new Map<number, CanvasPattern | null>();
+    // World-locked paper tooth batched path:
+    // Group contiguous visible dabs sharing the same bite bucket into a single
+    // scratch-canvas mask + single source-in pattern pass + single tile blit.
+    // This reduces thin-pencil (<=10px) offscreen source-in + blit calls by 10x-40x on tablets.
+    const MAX_RUN_SPAN = 520;
+    const pad = 2;
+    let runBiteBucket = -1;
+    let runMinX = Infinity;
+    let runMinY = Infinity;
+    let runMaxX = -Infinity;
+    let runMaxY = -Infinity;
+    const runIndices: number[] = [];
 
     for (let i = 0; i < dabs.length; i++) {
       const dab = dabs[i];
-      const maxR = Math.max(dab.majorR, dab.minorR);
-      const pad = 2;
-      const boxSize = Math.max(6, Math.ceil((maxR + pad) * 2));
+      const maxR = Math.max(dab.majorR, dab.minorR) + pad;
+      const dMinX = dab.x - maxR;
+      const dMinY = dab.y - maxR;
+      const dMaxX = dab.x + maxR;
+      const dMaxY = dab.y + maxR;
 
-      if (boxSize > this.dabScratch.width || boxSize > this.dabScratch.height) {
-        const nextDim = Math.max(boxSize, this.dabScratch.width, 160);
-        this.dabScratch.width = nextDim;
-        this.dabScratch.height = nextDim;
+      if (
+        tileBounds &&
+        (dMaxX < tileBounds.minX ||
+          dMinX > tileBounds.maxX ||
+          dMaxY < tileBounds.minY ||
+          dMinY > tileBounds.maxY)
+      ) {
+        continue;
       }
 
       const biteBucket = clamp(Math.round(dab.bite * 3), 0, 3);
-      let pattern = patterns.get(biteBucket);
-      if (pattern === undefined) {
-        const tile = this.getPaperToothTile(color, grainBucket, biteBucket);
-        pattern = sCtx.createPattern(tile, 'repeat');
-        patterns.set(biteBucket, pattern);
+      if (runIndices.length > 0) {
+        const nextMinX = Math.min(runMinX, dMinX);
+        const nextMinY = Math.min(runMinY, dMinY);
+        const nextMaxX = Math.max(runMaxX, dMaxX);
+        const nextMaxY = Math.max(runMaxY, dMaxY);
+        const spanW = tileBounds
+          ? Math.min(nextMaxX, tileBounds.maxX) -
+            Math.max(nextMinX, tileBounds.minX)
+          : nextMaxX - nextMinX;
+        const spanH = tileBounds
+          ? Math.min(nextMaxY, tileBounds.maxY) -
+            Math.max(nextMinY, tileBounds.minY)
+          : nextMaxY - nextMinY;
+
+        if (
+          biteBucket !== runBiteBucket ||
+          spanW > MAX_RUN_SPAN ||
+          spanH > MAX_RUN_SPAN
+        ) {
+          this.flushGrainRun(
+            ctx,
+            color,
+            grainBucket,
+            runBiteBucket,
+            dabs,
+            runIndices,
+            runMinX,
+            runMinY,
+            runMaxX,
+            runMaxY,
+            tileBounds
+          );
+          runIndices.length = 0;
+          runMinX = Infinity;
+          runMinY = Infinity;
+          runMaxX = -Infinity;
+          runMaxY = -Infinity;
+        }
       }
 
-      const half = boxSize * 0.5;
-      sCtx.setTransform(1, 0, 0, 1, 0, 0);
-      sCtx.globalCompositeOperation = 'source-over';
-      sCtx.globalAlpha = 1;
-      sCtx.clearRect(0, 0, boxSize, boxSize);
+      runBiteBucket = biteBucket;
+      runIndices.push(i);
+      if (dMinX < runMinX) runMinX = dMinX;
+      if (dMinY < runMinY) runMinY = dMinY;
+      if (dMaxX > runMaxX) runMaxX = dMaxX;
+      if (dMaxY > runMaxY) runMaxY = dMaxY;
+    }
 
-      // Step 1: Stamp soft elliptical core mask centered in scratch box
-      sCtx.save();
-      sCtx.translate(half, half);
-      if (dab.majorR > dab.minorR * 1.03) {
-        sCtx.rotate(dab.angle);
-      }
-      sCtx.drawImage(
-        this.coreMask,
-        -dab.majorR,
-        -dab.minorR,
-        dab.majorR * 2,
-        dab.minorR * 2
-      );
-      sCtx.restore();
-
-      // Step 2: Intersect with world-space locked paper tooth pattern
-      // Align pattern origin to exact world coordinates (dab.x - half, dab.y - half)
-      if (pattern) {
-        const ox = -(((dab.x - half) % PAPER_TILE_SIZE) + PAPER_TILE_SIZE) % PAPER_TILE_SIZE;
-        const oy = -(((dab.y - half) % PAPER_TILE_SIZE) + PAPER_TILE_SIZE) % PAPER_TILE_SIZE;
-        sCtx.save();
-        sCtx.globalCompositeOperation = 'source-in';
-        sCtx.translate(ox, oy);
-        sCtx.fillStyle = pattern;
-        sCtx.fillRect(-ox, -oy, boxSize, boxSize);
-        sCtx.restore();
-      } else {
-        sCtx.save();
-        sCtx.globalCompositeOperation = 'source-in';
-        sCtx.fillStyle = color;
-        sCtx.fillRect(0, 0, boxSize, boxSize);
-        sCtx.restore();
-      }
-
-      // Step 3: Blit textured graphite dab onto layer tile with flow-compensated alpha
-      ctx.globalAlpha = dab.dabAlpha;
-      ctx.drawImage(
-        this.dabScratch,
-        0,
-        0,
-        boxSize,
-        boxSize,
-        dab.x - half,
-        dab.y - half,
-        boxSize,
-        boxSize
+    if (runIndices.length > 0) {
+      this.flushGrainRun(
+        ctx,
+        color,
+        grainBucket,
+        runBiteBucket,
+        dabs,
+        runIndices,
+        runMinX,
+        runMinY,
+        runMaxX,
+        runMaxY,
+        tileBounds
       );
     }
   }
