@@ -442,7 +442,10 @@ export function createNewSketchbookPage(
     bookId: book.id,
     layers: createDefaultLayers(),
     backgroundColor: book.defaultBackgroundColor || DEFAULT_CANVAS_BG,
-    grid: {...book.defaultGrid},
+    grid: {
+      ...createDefaultGridSettings(),
+      ...(book.defaultGrid ?? {}),
+    },
     createdAt: now,
     updatedAt: now,
   };

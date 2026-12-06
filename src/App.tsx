@@ -1184,6 +1184,7 @@ export default function App() {
 
   // Persist active page metadata & thumbnail (debounced)
   const boardSaveTimerRef = useRef<number | null>(null);
+  const dirtyBookDefaultsIdRef = useRef<string | null>(null);
   const persistBoardMetadata = useCallback(
     (board: BoardRecord, updateThumb = false) => {
       const engine = engineRef.current;
@@ -1213,12 +1214,23 @@ export default function App() {
       setActivePage(nextPage);
       void adapter.savePage(nextPage);
 
-      if (updateThumb && book.pageIds[0] === nextPage.id && nextThumb) {
+      const shouldUpdateCover = Boolean(
+        updateThumb && book.pageIds[0] === nextPage.id && nextThumb
+      );
+      const shouldPersistBookDefaults =
+        dirtyBookDefaultsIdRef.current === book.id;
+
+      if (shouldUpdateCover || shouldPersistBookDefaults) {
         const nextBook: SketchbookRecord = {
           ...book,
-          coverThumbnailUrl: nextThumb,
+          ...(shouldUpdateCover && nextThumb
+            ? {coverThumbnailUrl: nextThumb}
+            : {}),
           updatedAt: now,
         };
+        if (shouldPersistBookDefaults) {
+          dirtyBookDefaultsIdRef.current = null;
+        }
         activeBookRef.current = nextBook;
         setActiveBook(nextBook);
         setSketchbooks((prev) =>
@@ -1309,10 +1321,19 @@ export default function App() {
         );
         const fitCamera = computeBookFitCamera(book, liveVw, liveVh);
 
-        let updatedBook = book;
-        if (book.lastOpenedPageId !== page.id) {
+        let updatedBook =
+          activeBookRef.current &&
+          activeBookRef.current.id === book.id &&
+          activeBookRef.current.coverThumbnailUrl &&
+          activeBookRef.current.coverThumbnailUrl !== book.coverThumbnailUrl
+            ? {
+                ...book,
+                coverThumbnailUrl: activeBookRef.current.coverThumbnailUrl,
+              }
+            : book;
+        if (updatedBook.lastOpenedPageId !== page.id) {
           updatedBook = {
-            ...book,
+            ...updatedBook,
             lastOpenedPageId: page.id,
             updatedAt: Date.now(),
           };
@@ -2467,6 +2488,10 @@ export default function App() {
     };
     await adapter.savePage(newPage);
     await adapter.saveBook(nextBook);
+    if (dirtyBookDefaultsIdRef.current === nextBook.id) {
+      dirtyBookDefaultsIdRef.current = null;
+    }
+    activeBookRef.current = nextBook;
     await openSketchbookPage(adapter, nextBook, newPage.id);
     showToast(`P.${nextBook.pageIds.length}（白紙）を追加しました`);
   }, [openSketchbookPage, showToast]);
@@ -2498,6 +2523,9 @@ export default function App() {
       };
       await adapter.deletePage(book.id, curPage.id);
       await adapter.saveBook(trimmedBook);
+      if (dirtyBookDefaultsIdRef.current === trimmedBook.id) {
+        dirtyBookDefaultsIdRef.current = null;
+      }
       await openSketchbookPage(adapter, trimmedBook, prevPageId, {
         skipFlushPrevious: true,
       });
@@ -2520,6 +2548,10 @@ export default function App() {
     };
     await adapter.savePage(newPage);
     await adapter.saveBook(nextBook);
+    if (dirtyBookDefaultsIdRef.current === nextBook.id) {
+      dirtyBookDefaultsIdRef.current = null;
+    }
+    activeBookRef.current = nextBook;
     await openSketchbookPage(adapter, nextBook, newPage.id);
     showToast(`P.${nextBook.pageIds.length} を追加しました`);
   }, [openSketchbookPage, showToast]);
@@ -2544,6 +2576,9 @@ export default function App() {
       };
       await adapter.savePage(newPage);
       await adapter.saveBook(nextBook);
+      if (dirtyBookDefaultsIdRef.current === nextBook.id) {
+        dirtyBookDefaultsIdRef.current = null;
+      }
       activeBookRef.current = nextBook;
       setActiveBook(nextBook);
       setSketchbooks((prev) =>
@@ -4382,17 +4417,33 @@ export default function App() {
 
   const handleChangeBackgroundColor = useCallback(
     (color: string) => {
-      setActiveBoard((prev) => {
-        if (!prev) return prev;
-        const updated = {
-          ...prev,
-          backgroundColor: color,
-          updatedAt: Date.now(),
+      const prevBoard = activeBoardRef.current;
+      if (!prevBoard) return;
+      const now = Date.now();
+      const updatedBoard: BoardRecord = {
+        ...prevBoard,
+        backgroundColor: color,
+        updatedAt: now,
+      };
+      activeBoardRef.current = updatedBoard;
+      setActiveBoard(updatedBoard);
+      scheduleBoardSave(updatedBoard, true);
+
+      const curBook = activeBookRef.current;
+      if (curBook && curBook.defaultBackgroundColor !== color) {
+        const updatedBook: SketchbookRecord = {
+          ...curBook,
+          defaultBackgroundColor: color,
+          updatedAt: now,
         };
-        activeBoardRef.current = updated;
-        scheduleBoardSave(updated, true);
-        return updated;
-      });
+        activeBookRef.current = updatedBook;
+        dirtyBookDefaultsIdRef.current = updatedBook.id;
+        setActiveBook(updatedBook);
+        setSketchbooks((prev) =>
+          prev.map((b) => (b.id === updatedBook.id ? updatedBook : b))
+        );
+      }
+
       requestRender();
     },
     [requestRender, scheduleBoardSave]
@@ -4400,19 +4451,35 @@ export default function App() {
 
   const handleUpdateBoardGrid = useCallback(
     (partial: Partial<BoardGridSettings>) => {
-      setActiveBoard((prev) => {
-        if (!prev) return prev;
-        const currentGrid = resolveBoardGridSettings(prev.grid);
-        const nextGrid = resolveBoardGridSettings({...currentGrid, ...partial});
-        const updated: BoardRecord = {
-          ...prev,
-          grid: nextGrid,
-          updatedAt: Date.now(),
+      const prevBoard = activeBoardRef.current;
+      if (!prevBoard) return;
+      const now = Date.now();
+      const currentGrid = resolveBoardGridSettings(prevBoard.grid);
+      const nextGrid = resolveBoardGridSettings({...currentGrid, ...partial});
+      const updatedBoard: BoardRecord = {
+        ...prevBoard,
+        grid: nextGrid,
+        updatedAt: now,
+      };
+      activeBoardRef.current = updatedBoard;
+      setActiveBoard(updatedBoard);
+      scheduleBoardSave(updatedBoard, true);
+
+      const curBook = activeBookRef.current;
+      if (curBook) {
+        const updatedBook: SketchbookRecord = {
+          ...curBook,
+          defaultGrid: {...nextGrid},
+          updatedAt: now,
         };
-        activeBoardRef.current = updated;
-        scheduleBoardSave(updated, true);
-        return updated;
-      });
+        activeBookRef.current = updatedBook;
+        dirtyBookDefaultsIdRef.current = updatedBook.id;
+        setActiveBook(updatedBook);
+        setSketchbooks((prev) =>
+          prev.map((b) => (b.id === updatedBook.id ? updatedBook : b))
+        );
+      }
+
       requestRender();
     },
     [requestRender, scheduleBoardSave]
