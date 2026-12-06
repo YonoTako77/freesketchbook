@@ -1,4 +1,4 @@
-import {LayerId, TileRecord} from '../types/board';
+import {LayerId, TileRecord, makeTileDbKey} from '../types/board';
 import {
   SketchbookPageRecord,
   SketchbookRecord,
@@ -7,7 +7,6 @@ import {
   SketchbookWorkspaceMeta,
   normalizeSketchbookPage,
 } from '../types/sketchbook';
-import {makeTileDbKey} from './boardDb';
 
 // File System Access API ambient typings (supported on Chromium Desktop)
 interface FileSystemWritableLike {
@@ -79,7 +78,7 @@ export interface SketchbookStorageAdapter {
 
 // ---------- Handle persistence DB (stores FileSystemDirectoryHandle across reloads) ----------
 
-const HANDLE_DB_NAME = 'shirobook-fs-handles';
+const HANDLE_DB_NAME = 'shirobook-app-fs-handles';
 const HANDLE_DB_VERSION = 1;
 const HANDLE_STORE = 'handles';
 const ROOT_DIR_KEY = 'os-root-directory';
@@ -425,7 +424,7 @@ class DirectoryHandleSketchbookAdapter implements SketchbookStorageAdapter {
 
 // ---------- Fallback IndexedDB Adapter (for restricted frames where OPFS is unavailable) ----------
 
-const FALLBACK_DB_NAME = 'shirobook-fallback-db';
+const FALLBACK_DB_NAME = 'shirobook-app-fallback-db';
 const FALLBACK_DB_VERSION = 1;
 const STORE_META = 'meta';
 const STORE_BOOKS = 'books';
@@ -709,9 +708,12 @@ async function createOpfsOrFallbackAdapter(): Promise<{
     try {
       const opfsRoot =
         (await navigator.storage.getDirectory()) as unknown as FileSystemDirectoryHandleLike;
-      const appDir = await opfsRoot.getDirectoryHandle('shirobook-workspace', {
-        create: true,
-      });
+      const appDir = await opfsRoot.getDirectoryHandle(
+        'shirobook-app-workspace',
+        {
+          create: true,
+        }
+      );
       return {
         adapter: new DirectoryHandleSketchbookAdapter(appDir, 'opfs', null),
         isPersistentStorageGranted: persistentGranted,
@@ -825,7 +827,7 @@ export async function pickAndConnectOsDirectory(
   let dirHandle: FileSystemDirectoryHandleLike;
   try {
     dirHandle = await picker({
-      id: 'shirobook-workspace',
+      id: 'shirobook-app-workspace',
       mode: 'readwrite',
       startIn: 'documents',
     });

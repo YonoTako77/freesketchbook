@@ -8,8 +8,6 @@ import {
   normalizeLayersList,
 } from './board';
 
-export type AppMode = 'board' | 'sketchbook';
-
 export interface PageBounds {
   width: number;
   height: number;
@@ -644,56 +642,5 @@ export function computeSketchbookMemoryAdvisory(params: {
     return `高解像度用紙（${pageWidth}×${pageHeight}）で ${layerCount} 層使用中です。端末によっては動作が重くなる場合があります。`;
   }
   return null;
-}
-
-export function detectAppModeFromLocation(): AppMode {
-  if (typeof window === 'undefined') return 'board';
-  const envDefault = (import.meta.env?.VITE_DEFAULT_APP ?? '')
-    .toString()
-    .trim()
-    .toLowerCase();
-  const path = window.location.pathname.toLowerCase();
-  const hash = window.location.hash.toLowerCase();
-  const params = new URLSearchParams(window.location.search);
-  const queryMode = (params.get('mode') ?? '').toLowerCase();
-
-  if (
-    queryMode === 'board' ||
-    hash === '#/board' ||
-    hash === '#board'
-  ) {
-    return 'board';
-  }
-  if (
-    queryMode === 'sketchbook' ||
-    path.endsWith('/sketchbook') ||
-    path.includes('/sketchbook/') ||
-    hash.startsWith('#/sketchbook') ||
-    hash === '#sketchbook'
-  ) {
-    return 'sketchbook';
-  }
-  if (envDefault === 'sketchbook') {
-    return 'sketchbook';
-  }
-  return 'board';
-}
-
-/**
- * Resolves the optional external standalone ShiroBook URL configured via VITE_SHIROBOOK_URL.
- * Strictly allows only http: and https: schemes to avoid unsafe navigation targets.
- */
-export function resolveExternalShiroBookUrl(): string | null {
-  const raw = (import.meta.env?.VITE_SHIROBOOK_URL ?? '').toString().trim();
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return null;
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
 }
 

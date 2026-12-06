@@ -58,10 +58,10 @@ export default defineConfig(({command}) => {
         manifest: {
           id: base,
           lang: 'ja',
-          name: 'ShiroBoard — 無限ラクガキ帳',
-          short_name: 'ShiroBoard',
+          name: 'ShiroBook — スケッチブック',
+          short_name: 'ShiroBook',
           description:
-            '無限に続く白いラクガキ帳。固定4レイヤー・多彩な画材・回転拡大・範囲保存・オフライン対応のフリーボードPWAアプリ。',
+            '複数ページ対応のデジタルスケッチブック。最大50レイヤー・多彩な画材・OSフォルダ保存・PDF印刷・オフライン対応のPWAアプリ。',
           theme_color: '#ffffff',
           background_color: '#ffffff',
           display: 'standalone',
@@ -90,6 +90,7 @@ export default defineConfig(({command}) => {
           ],
         },
         workbox: {
+          cacheId: 'shirobook-pwa',
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
@@ -99,7 +100,7 @@ export default defineConfig(({command}) => {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'google-fonts-cache',
+                cacheName: 'shirobook-google-fonts-cache',
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
@@ -113,7 +114,7 @@ export default defineConfig(({command}) => {
               urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'gstatic-fonts-cache',
+                cacheName: 'shirobook-gstatic-fonts-cache',
                 expiration: {
                   maxEntries: 20,
                   maxAgeSeconds: 60 * 60 * 24 * 365,

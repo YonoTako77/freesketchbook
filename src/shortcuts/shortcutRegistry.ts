@@ -65,7 +65,7 @@ export interface ShortcutMeta {
 
 export type ShortcutMap = Record<ShortcutActionId, KeyBinding>;
 
-const STORAGE_KEY = 'shiroboard-shortcuts-v1';
+const STORAGE_KEY = 'shirobook-shortcuts-v1';
 
 // Optional Keyboard Layout API cache (Chromium) for accurate JIS/ISO symbol resolution even when IME sends e.key === 'Process'
 let cachedLayoutMap: Map<string, string> | null = null;

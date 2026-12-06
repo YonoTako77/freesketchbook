@@ -1,4 +1,4 @@
-import {LayerId, TileRecord} from '../types/board';
+import {LayerId, TileRecord, makeTileDbKey} from '../types/board';
 import {
   SketchbookPageRecord,
   SketchbookRecord,
@@ -7,7 +7,6 @@ import {
   generateSketchbookId,
   normalizeSketchbookPage,
 } from '../types/sketchbook';
-import {makeTileDbKey} from './boardDb';
 import {SketchbookStorageAdapter} from './sketchbookStorage';
 
 const BOOK_ARCHIVE_MAGIC = 'SHIROBK1';

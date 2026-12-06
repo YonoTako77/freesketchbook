@@ -1,7 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <rect width="512" height="512" rx="112" fill="#18181B"/>
-  <rect x="64" y="64" width="384" height="384" rx="72" fill="#FFFFFF"/>
-  <path d="M156 322C186 244 242 184 316 170C298 242 254 294 184 334L156 322Z" fill="#18181B"/>
-  <path d="M148 348C188 332 232 324 282 328C322 331 350 322 366 306" stroke="#2563EB" stroke-width="22" stroke-linecap="round"/>
-  <circle cx="348" cy="164" r="18" fill="#18181B"/>
+  <!-- Monochrome Studio Base (zinc-950) -->
+  <rect width="512" height="512" rx="112" fill="#09090B"/>
+  <rect x="14" y="14" width="484" height="484" rx="100" stroke="#27272A" stroke-width="2"/>
+
+  <!-- Hardcover Outer Spine & Fore-Edge Cross-Section Base -->
+  <path d="M84 148C84 139.163 91.1634 132 100 132H412C420.837 132 428 139.163 428 148V378C428 386.837 420.837 394 412 394H284C272 394 264 399 256 406C248 399 240 394 228 394H100C91.1634 394 84 386.837 84 378V148Z" fill="#27272A"/>
+
+  <!-- Lower Page Stack Cross-Section (Layer 2) -->
+  <path d="M92 140C92 133.373 97.3726 128 104 128H408C414.627 128 420 133.373 420 140V366C420 372.627 414.627 378 408 378H286C272 378 263 383 256 390C249 383 240 378 226 378H104C97.3726 378 92 372.627 92 366V140Z" fill="#71717A"/>
+
+  <!-- Mid Page Stack Cross-Section (Layer 1) -->
+  <path d="M98 134C98 128.477 102.477 124 108 124H404C409.523 124 414 128.477 414 134V354C414 359.523 409.523 364 404 364H288C273 364 263 369 256 376C249 369 239 364 224 364H108C102.477 364 98 359.523 98 354V134Z" fill="#D4D4D8"/>
+
+  <!-- Left Open Spread Page (Soft Paper Neutral) -->
+  <path d="M104 124C104 118.477 108.477 114 114 114H208C228 114 241 121 249 132V362C241 353 227 348 208 348H114C108.477 348 104 343.523 104 338V124Z" fill="#F4F4F5"/>
+
+  <!-- Subtle Left Gutter Shading Toward Spine -->
+  <path d="M226 117C236 120 244 125 249 132V362C244 356 236 352 226 349V117Z" fill="#E4E4E7"/>
+
+  <!-- Right Open Spread Page (Pure Studio White) -->
+  <path d="M263 132C271 121 284 114 304 114H398C403.523 114 408 118.477 408 124V338C408 343.523 403.523 348 398 348H304C285 348 271 353 263 362V132Z" fill="#FFFFFF"/>
+
+  <!-- Center Spine Gutter (Crisp Architectural Spine) -->
+  <rect x="249" y="122" width="14" height="256" fill="#09090B"/>
+  <rect x="254" y="128" width="4" height="244" rx="2" fill="#27272A"/>
+
+  <!-- Minimalist Ink Bookmark Ribbon on Right Page -->
+  <path d="M338 114H372V206L355 190L338 206V114Z" fill="#09090B"/>
+
+  <!-- Subtle Architectural Sketch Grid Rules on Left Page -->
+  <rect x="134" y="164" width="66" height="8" rx="4" fill="#D4D4D8"/>
+  <rect x="134" y="192" width="52" height="8" rx="4" fill="#D4D4D8"/>
+  <rect x="134" y="294" width="76" height="6" rx="3" fill="#D4D4D8"/>
+  <rect x="134" y="314" width="44" height="6" rx="3" fill="#D4D4D8"/>
 </svg>

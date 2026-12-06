@@ -2244,7 +2244,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
                           ブラシファイルをここにドロップ
                         </p>
                         <p className="text-xs text-zinc-500 mt-1.5">
-                          Photoshop (.abr) · Procreate (.brush / .brushset) · 画像先端 (PNG/WebP/JPEG) · ShiroBoard (.shirobrush)
+                          Photoshop (.abr) · Procreate (.brush / .brushset) · 画像先端 (PNG/WebP/JPEG) · ShiroBook / ShiroBoard (.shirobrush)
                         </p>
                         <button
                           type="button"

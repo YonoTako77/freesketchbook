@@ -1,4 +1,4 @@
-import {LayerConfig, LayerId, TileRecord} from '../types/board';
+import {LayerConfig, LayerId, TileRecord, makeTileDbKey} from '../types/board';
 import {
   MAX_PAGE_DIM,
   MIN_PAGE_DIM,
@@ -11,7 +11,6 @@ import {
   fitDimensionsWithinLimits,
 } from '../types/sketchbook';
 import {TILE_SIZE} from '../engine/cameraMath';
-import {makeTileDbKey} from './boardDb';
 import {SketchbookStorageAdapter} from './sketchbookStorage';
 
 export interface ResizeSketchbookOptions {

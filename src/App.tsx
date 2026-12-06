@@ -6,11 +6,10 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {ExternalLink, EyeOff, ImagePlus, Lock, X} from 'lucide-react';
+import {EyeOff, ImagePlus, Lock} from 'lucide-react';
 import {
   BoardGridSettings,
   BoardRecord,
-  BoardResolutionScale,
   BrushSettings,
   CameraState,
   CreativeToolType,
@@ -23,7 +22,6 @@ import {
   GlobalPressureSettings,
   LayerConfig,
   LayerId,
-  MAX_LAYERS,
   MIN_LAYERS,
   RulerSettings,
   SelectionLayerScope,
@@ -32,46 +30,38 @@ import {
   createDefaultCamera,
   createDefaultRulerSettings,
   createDefaultToolBrushProfiles,
-  createNewBoard,
   createNextLayer,
   getBrushProfileKey,
   isLayerEditable,
+  makeTileDbKey,
   normalizeHistoryLimit,
   reindexLayers,
-  resolveBoardDpi,
   resolveBoardGridSettings,
-  resolveBoardResolutionScale,
   resolveRulerSettings,
   resolveSelectionTargetLayerIds,
   resolveToolBrushProfileMap,
 } from './types/board';
 import {
-  deleteBoard,
-  deleteBoardLayerTiles,
   deleteCustomBrush,
   deleteCustomBrushesBatch,
   deleteCustomBrushFolder,
-  duplicateBoard,
-  importBoardsAndTiles,
   importCustomBrushFoldersToDb,
   importCustomBrushesToDb,
-  listBoards,
   listCustomBrushFolders,
   listCustomBrushes,
-  loadAllTiles,
-  loadBoardTiles,
-  saveBoard,
   saveCustomBrush,
   saveCustomBrushFolder,
   saveCustomBrushFoldersBatch,
   saveCustomBrushesBatch,
-} from './storage/boardDb';
+} from './storage/customBrushDb';
 import {
   CustomBrushCategory,
   CustomBrushFolder,
   CustomBrushRecord,
   CustomBrushRuntimeAssets,
+  MAX_CUSTOM_BRUSHES,
   applyCustomBrushToSettings,
+  createNewCustomBrushFolder,
   mapEngineKindToToolType,
 } from './types/customBrush';
 import {
@@ -80,12 +70,12 @@ import {
 } from './engine/customBrushEngine';
 import {
   BackupAppSettings,
-  BackupImportMode,
   BackupPreview,
-  buildBackupFilename,
+  SettingsMigrationSelection,
+  buildSettingsBackupFilename,
   formatByteSize,
-  packBackupArchive,
-  prepareImportRecords,
+  packSettingsBackupArchive,
+  prepareBrushImportRecords,
 } from './storage/backupArchive';
 import {
   ClipboardSelectionData,
@@ -146,10 +136,7 @@ import {
   createStrokeGuideSession,
   getActiveSymmetryTransforms,
 } from './engine/rulerMath';
-import {BoardLibraryDrawer} from './components/BoardLibraryDrawer';
-import {BoardResolutionModal} from './components/BoardResolutionModal';
 import {BrushStudioModal} from './components/BrushStudioModal';
-import {resizeInfiniteBoardResolution} from './storage/boardResize';
 import {ClipboardPasteBar} from './components/ClipboardPasteBar';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
@@ -178,15 +165,15 @@ import {
 import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
 import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
 import {PageOverviewModal} from './components/PageOverviewModal';
-import {ShiroBookMigrationModal} from './components/ShiroBookMigrationModal';
 import {SketchbookDrawer} from './components/SketchbookDrawer';
 import {SketchbookResizeModal} from './components/SketchbookResizeModal';
 import {
   buildShirobrushFilename,
   exportCustomBrushesToShirobrushBlob,
+  finalizeImportCandidate,
+  parseExternalBrushFile,
 } from './engine/brushImporters';
 import {
-  AppMode,
   MAX_SKETCHBOOK_LAYERS,
   ResizeAnchor,
   SketchbookPageRecord,
@@ -202,7 +189,6 @@ import {
   createNewSketchbookPage,
   generatePageId,
   resolveBookDpi,
-  resolveExternalShiroBookUrl,
 } from './types/sketchbook';
 import {
   InitializedSketchbookStorage,
@@ -218,7 +204,6 @@ import {
   importSketchbookArchive,
 } from './storage/sketchbookArchive';
 import {resizeSketchbookAllPages} from './storage/sketchbookResize';
-import {makeTileDbKey} from './storage/boardDb';
 import {
   clearSharedClipboard,
   decodeImageBlobToClipboardData,
@@ -242,13 +227,13 @@ import {
   saveShortcuts,
 } from './shortcuts/shortcutRegistry';
 
-const DOCK_POS_STORAGE_KEY = 'shiroboard-dock-pos-v1';
-const DOCK_BRUSH_FOLDER_STORAGE_KEY = 'shiroboard-dock-brush-folder-v1';
-const STYLUS_ONLY_STORAGE_KEY = 'shiroboard-stylus-only-v1';
-const GLOBAL_PRESSURE_STORAGE_KEY = 'shiroboard-global-pressure-v1';
-const TOOL_PROFILES_STORAGE_KEY = 'shiroboard-tool-profiles-v1';
-const HISTORY_LIMIT_STORAGE_KEY = 'shiroboard-history-limit-v1';
-const RULER_SETTINGS_STORAGE_KEY = 'shiroboard-ruler-settings-v1';
+const DOCK_POS_STORAGE_KEY = 'shirobook-dock-pos-v1';
+const DOCK_BRUSH_FOLDER_STORAGE_KEY = 'shirobook-dock-brush-folder-v1';
+const STYLUS_ONLY_STORAGE_KEY = 'shirobook-stylus-only-v1';
+const GLOBAL_PRESSURE_STORAGE_KEY = 'shirobook-global-pressure-v1';
+const TOOL_PROFILES_STORAGE_KEY = 'shirobook-tool-profiles-v1';
+const HISTORY_LIMIT_STORAGE_KEY = 'shirobook-history-limit-v1';
+const RULER_SETTINGS_STORAGE_KEY = 'shirobook-ruler-settings-v1';
 
 function loadInitialHistoryLimit(): number {
   if (typeof window !== 'undefined') {
@@ -423,11 +408,6 @@ interface QueuedImageItem {
   dropWorld?: Point2D;
 }
 
-interface AppProps {
-  appMode?: AppMode;
-  onSwitchAppMode?: (mode: AppMode) => void;
-}
-
 function pageRecordToBoardView(
   book: SketchbookRecord,
   page: SketchbookPageRecord,
@@ -447,12 +427,8 @@ function pageRecordToBoardView(
   };
 }
 
-export default function App({
-  appMode = 'board',
-  onSwitchAppMode,
-}: AppProps) {
-  const isSketchbook = appMode === 'sketchbook';
-  const effectiveMaxLayers = isSketchbook ? MAX_SKETCHBOOK_LAYERS : MAX_LAYERS;
+export default function App() {
+  const effectiveMaxLayers = MAX_SKETCHBOOK_LAYERS;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<InfiniteCanvasEngine | null>(null);
@@ -463,13 +439,12 @@ export default function App({
     vh: typeof window !== 'undefined' ? window.innerHeight : 800,
   }));
 
-  // Multi-board state (in sketchbook mode, activeBoard mirrors the currently open page)
-  const [boards, setBoards] = useState<BoardRecord[]>([]);
+  // Active page view-model & camera state
   const [activeBoard, setActiveBoard] = useState<BoardRecord | null>(null);
   const [activeLayerId, setActiveLayerId] = useState<LayerId>('layer-1');
   const [camera, setCamera] = useState<CameraState>(createDefaultCamera);
 
-  // Sketchbook mode state (inert in ShiroBoard infinite canvas mode)
+  // Sketchbook state
   const [sketchbooks, setSketchbooks] = useState<SketchbookRecord[]>([]);
   const [activeBook, setActiveBook] = useState<SketchbookRecord | null>(null);
   const [activePage, setActivePage] = useState<SketchbookPageRecord | null>(
@@ -602,27 +577,12 @@ export default function App({
     | null
   >(null);
   const [showBoardDrawer, setShowBoardDrawer] = useState(false);
-  const [boardResolutionTargetId, setBoardResolutionTargetId] = useState<
-    string | null
-  >(null);
-  const [isResizingInfiniteBoard, setIsResizingInfiniteBoard] = useState(false);
-  const [boardResizeProgressLabel, setBoardResizeProgressLabel] = useState<
-    string | null
-  >(null);
-  const [boardResizeErrorMessage, setBoardResizeErrorMessage] = useState<
-    string | null
-  >(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showShortcutModal, setShowShortcutModal] = useState(false);
   const [showPressureCurveModal, setShowPressureCurveModal] = useState(false);
   const [showDataTransferModal, setShowDataTransferModal] = useState(false);
-  const [showShiroBookMigrationModal, setShowShiroBookMigrationModal] =
-    useState(false);
   const [isExportingMigrationBrushes, setIsExportingMigrationBrushes] =
     useState(false);
-  const [migrationBannerDismissed, setMigrationBannerDismissed] =
-    useState(false);
-  const externalShiroBookUrl = useMemo(() => resolveExternalShiroBookUrl(), []);
   const [showBrushStudioModal, setShowBrushStudioModal] = useState(false);
   const [brushStudioInitialMode, setBrushStudioInitialMode] = useState<
     'editor' | 'organize' | 'import'
@@ -657,7 +617,6 @@ export default function App({
   const customBrushSaveTimerRef = useRef<number | null>(null);
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
   const [isExportingBackup, setIsExportingBackup] = useState(false);
-  const [exportingBoardId, setExportingBoardId] = useState<string | null>(null);
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(() =>
     loadShortcuts()
   );
@@ -793,24 +752,15 @@ export default function App({
     isSelectingCrop ||
     showExportModal ||
     showBoardDrawer ||
-    Boolean(boardResolutionTargetId) ||
     showPageOverview ||
     Boolean(resizeTargetBookId) ||
     showShortcutModal ||
     showPressureCurveModal ||
     showDataTransferModal ||
-    showShiroBookMigrationModal ||
     showBrushStudioModal ||
     showImageTrimModal;
 
-  const activeBoardDensityScale = useMemo(
-    () => (!isSketchbook ? resolveBoardResolutionScale(activeBoard) : 1),
-    [isSketchbook, activeBoard]
-  );
-
   // Live refs for 60fps pointer/RAF loops without stale closures
-  const activeBoardDensityScaleRef = useRef(activeBoardDensityScale);
-  activeBoardDensityScaleRef.current = activeBoardDensityScale;
   const cameraRef = useRef(camera);
   cameraRef.current = camera;
   const activeBoardRef = useRef(activeBoard);
@@ -850,8 +800,6 @@ export default function App({
   showShortcutModalRef.current = showShortcutModal;
   const showDataTransferModalRef = useRef(showDataTransferModal);
   showDataTransferModalRef.current = showDataTransferModal;
-  const showShiroBookMigrationModalRef = useRef(showShiroBookMigrationModal);
-  showShiroBookMigrationModalRef.current = showShiroBookMigrationModal;
   const showImageTrimModalRef = useRef(showImageTrimModal);
   showImageTrimModalRef.current = showImageTrimModal;
   const showBrushStudioModalRef = useRef(showBrushStudioModal);
@@ -916,7 +864,6 @@ export default function App({
     );
     const rawDiameter =
       brushSettingsRef.current.size *
-      activeBoardDensityScaleRef.current *
       cameraRef.current.zoom *
       getBrushCursorDiameterScale(tool);
     const diameter = clamp(rawDiameter, 6, maxDiameter);
@@ -935,7 +882,6 @@ export default function App({
   }, [
     syncBrushCursorElement,
     brushSettings.size,
-    activeBoardDensityScale,
     camera.zoom,
     activeTool,
     isOverlayBlocking,
@@ -1236,92 +1182,66 @@ export default function App({
     requestRender();
   }, [requestRender]);
 
-  // Persist board metadata & thumbnail (debounced)
+  // Persist active page metadata & thumbnail (debounced)
   const boardSaveTimerRef = useRef<number | null>(null);
   const persistBoardMetadata = useCallback(
     (board: BoardRecord, updateThumb = false) => {
       const engine = engineRef.current;
-      if (isSketchbook) {
-        const adapter = storageAdapterRef.current;
-        const book = activeBookRef.current;
-        const curPage = activePageRef.current;
-        if (!adapter || !book || !curPage || curPage.id !== board.id) return;
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      const curPage = activePageRef.current;
+      if (!adapter || !book || !curPage || curPage.id !== board.id) return;
 
-        const now = Date.now();
-        let nextThumb = curPage.thumbnailDataUrl;
-        if (updateThumb && engine) {
-          nextThumb = engine.generatePageThumbnail(
-            board.layers,
-            board.backgroundColor,
-            resolveBoardGridSettings(board.grid)
-          );
-        }
-        const nextPage: SketchbookPageRecord = {
-          ...curPage,
-          layers: board.layers,
-          backgroundColor: board.backgroundColor,
-          grid: board.grid,
-          thumbnailDataUrl: nextThumb,
+      const now = Date.now();
+      let nextThumb = curPage.thumbnailDataUrl;
+      if (updateThumb && engine) {
+        nextThumb = engine.generatePageThumbnail(
+          board.layers,
+          board.backgroundColor,
+          resolveBoardGridSettings(board.grid)
+        );
+      }
+      const nextPage: SketchbookPageRecord = {
+        ...curPage,
+        layers: board.layers,
+        backgroundColor: board.backgroundColor,
+        grid: board.grid,
+        thumbnailDataUrl: nextThumb,
+        updatedAt: now,
+      };
+      activePageRef.current = nextPage;
+      setActivePage(nextPage);
+      void adapter.savePage(nextPage);
+
+      if (updateThumb && book.pageIds[0] === nextPage.id && nextThumb) {
+        const nextBook: SketchbookRecord = {
+          ...book,
+          coverThumbnailUrl: nextThumb,
           updatedAt: now,
         };
-        activePageRef.current = nextPage;
-        setActivePage(nextPage);
-        void adapter.savePage(nextPage);
-
-        if (updateThumb && book.pageIds[0] === nextPage.id && nextThumb) {
-          const nextBook: SketchbookRecord = {
-            ...book,
-            coverThumbnailUrl: nextThumb,
-            updatedAt: now,
-          };
-          activeBookRef.current = nextBook;
-          setActiveBook(nextBook);
-          setSketchbooks((prev) =>
-            prev
-              .map((b) => (b.id === nextBook.id ? nextBook : b))
-              .sort((a, b) => b.updatedAt - a.updatedAt)
-          );
-          void adapter.saveBook(nextBook);
-        }
-
-        if (engine) {
-          setMemoryAdvisory(
-            computeSketchbookMemoryAdvisory({
-              pageWidth: book.pageWidth,
-              pageHeight: book.pageHeight,
-              layerCount: board.layers.length,
-              activeTileCount: engine.getTotalActiveTileCount(),
-              isTouchDevice,
-            })
-          );
-        }
-        return;
+        activeBookRef.current = nextBook;
+        setActiveBook(nextBook);
+        setSketchbooks((prev) =>
+          prev
+            .map((b) => (b.id === nextBook.id ? nextBook : b))
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+        );
+        void adapter.saveBook(nextBook);
       }
 
-      let nextBoard = {...board, updatedAt: Date.now()};
-      if (updateThumb && engine) {
-        nextBoard = {
-          ...nextBoard,
-          thumbnailDataUrl: engine.generateThumbnail(
-            viewportRef.current.vw,
-            viewportRef.current.vh,
-            nextBoard.camera,
-            nextBoard.layers,
-            nextBoard.backgroundColor,
-            resolveBoardGridSettings(nextBoard.grid)
-          ),
-        };
+      if (engine) {
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: book.pageWidth,
+            pageHeight: book.pageHeight,
+            layerCount: board.layers.length,
+            activeTileCount: engine.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
       }
-      setBoards((prev) => {
-        const exists = prev.some((b) => b.id === nextBoard.id);
-        const list = exists
-          ? prev.map((b) => (b.id === nextBoard.id ? nextBoard : b))
-          : [nextBoard, ...prev];
-        return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
-      });
-      void saveBoard(nextBoard);
     },
-    [isSketchbook, isTouchDevice]
+    [isTouchDevice]
   );
 
   const scheduleBoardSave = useCallback(
@@ -1464,91 +1384,60 @@ export default function App({
     });
   }
 
-  // Initial load (ShiroBoard IndexedDB vs ShiroBook OS Folder / OPFS)
+  // Initial load (ShiroBook OS Folder / OPFS / IndexedDB fallback)
   useEffect(() => {
     let mounted = true;
     void (async () => {
-      if (isSketchbook) {
-        const init = await initializeSketchbookStorage();
-        if (!mounted) return;
-        storageAdapterRef.current = init.adapter;
-        savedOsHandleRef.current = init.savedHandle;
-        setStorageStatus(init.status);
+      const init = await initializeSketchbookStorage();
+      if (!mounted) return;
+      storageAdapterRef.current = init.adapter;
+      savedOsHandleRef.current = init.savedHandle;
+      setStorageStatus(init.status);
 
-        let booksList = await init.adapter.listBooks();
-        if (booksList.length === 0) {
-          const liveVw = Math.max(
-            1,
-            Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
-          );
-          const liveVh = Math.max(
-            1,
-            Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
-          );
-          const deviceSize = computeDevicePageSize(liveVw, liveVh);
-          const {book, firstPage} = createNewSketchbook({
-            title: 'スケッチブック 1',
-            pageWidth: deviceSize.width,
-            pageHeight: deviceSize.height,
-            sizePreset: 'device',
-          });
-          await init.adapter.saveBook(book);
-          await init.adapter.savePage(firstPage);
-          booksList = [book];
-        }
-        if (!mounted) return;
-        setSketchbooks(booksList);
-
-        const meta = await init.adapter.loadWorkspaceMeta();
-        const targetBook =
-          (meta?.activeBookId
-            ? booksList.find((b) => b.id === meta.activeBookId)
-            : null) ?? booksList[0];
-        const targetPageId = targetBook.pageIds.includes(
-          targetBook.lastOpenedPageId
-        )
-          ? targetBook.lastOpenedPageId
-          : targetBook.pageIds[0];
-
-        await openSketchbookPage(init.adapter, targetBook, targetPageId, {
-          skipFlushPrevious: true,
+      let booksList = await init.adapter.listBooks();
+      if (booksList.length === 0) {
+        const liveVw = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
+        );
+        const liveVh = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
+        );
+        const deviceSize = computeDevicePageSize(liveVw, liveVh);
+        const {book, firstPage} = createNewSketchbook({
+          title: 'スケッチブック 1',
+          pageWidth: deviceSize.width,
+          pageHeight: deviceSize.height,
+          sizePreset: 'device',
         });
-        return;
-      }
-
-      engineRef.current?.setPageBounds(null);
-      engineRef.current?.setTileStorageBridge(null);
-
-      let savedBoards = await listBoards();
-      if (savedBoards.length === 0) {
-        const first = createNewBoard('ボード 1');
-        await saveBoard(first);
-        savedBoards = [first];
+        await init.adapter.saveBook(book);
+        await init.adapter.savePage(firstPage);
+        booksList = [book];
       }
       if (!mounted) return;
-      const target = savedBoards[0];
-      const initialLayerId = target.layers[0]?.id ?? 'layer-1';
-      setBoards(savedBoards);
-      setActiveBoard(target);
-      setCamera(target.camera);
-      setActiveLayerId(initialLayerId);
-      setSelectionCustomLayerIds(target.layers.map((l) => l.id));
-      await engineRef.current?.loadBoard(target.id);
-      if (mounted) {
-        requestRender();
-      }
+      setSketchbooks(booksList);
+
+      const meta = await init.adapter.loadWorkspaceMeta();
+      const targetBook =
+        (meta?.activeBookId
+          ? booksList.find((b) => b.id === meta.activeBookId)
+          : null) ?? booksList[0];
+      const targetPageId = targetBook.pageIds.includes(
+        targetBook.lastOpenedPageId
+      )
+        ? targetBook.lastOpenedPageId
+        : targetBook.pageIds[0];
+
+      await openSketchbookPage(init.adapter, targetBook, targetPageId, {
+        skipFlushPrevious: true,
+      });
     })();
 
     return () => {
       mounted = false;
     };
-  }, [isSketchbook, openSketchbookPage, requestRender]);
-
-  // Keep engine world-density scale synced with the active ShiroBoard (1 for ShiroBook)
-  useEffect(() => {
-    engineRef.current?.setWorldDensityScale(activeBoardDensityScale);
-    requestRender();
-  }, [activeBoardDensityScale, requestRender]);
+  }, [openSketchbookPage]);
 
   // Viewport resize listener (keeps canvas backing store 1:1 with CSS box across mobile/tablet/desktop)
   useEffect(() => {
@@ -1911,276 +1800,7 @@ export default function App({
     [commitActiveTransform]
   );
 
-  // Board Switching & Management
-  const handleSelectBoard = useCallback(
-    async (boardId: string) => {
-      if (activeBoardRef.current?.id === boardId) return;
-      if (activeGradientDraftRef.current) {
-        commitActiveGradientDraft(true);
-      }
-      clearActiveSelection();
-      setSelectionLayerScope('active');
-      const engine = engineRef.current;
-      if (engine && activeBoardRef.current) {
-        await engine.flushDirtyTiles();
-        persistBoardMetadata(
-          {...activeBoardRef.current, camera: cameraRef.current},
-          true
-        );
-      }
-
-      const target = boards.find((b) => b.id === boardId);
-      if (!target) return;
-      const firstLayerId = target.layers[0]?.id ?? 'layer-1';
-      setActiveBoard(target);
-      setCamera(target.camera);
-      setActiveLayerId(firstLayerId);
-      setSelectionCustomLayerIds(target.layers.map((l) => l.id));
-      await engine?.loadBoard(target.id);
-      requestRender();
-    },
-    [
-      boards,
-      clearActiveSelection,
-      commitActiveGradientDraft,
-      persistBoardMetadata,
-      requestRender,
-    ]
-  );
-
-  const handleCreateBoard = useCallback(
-    async (options?: {
-      resolutionScale?: BoardResolutionScale;
-      dpi?: number;
-    }) => {
-      if (activeGradientDraftRef.current) {
-        commitActiveGradientDraft(true);
-      }
-      clearActiveSelection();
-      setSelectionLayerScope('active');
-      const engine = engineRef.current;
-      if (engine && activeBoardRef.current) {
-        await engine.flushDirtyTiles();
-        persistBoardMetadata(
-          {...activeBoardRef.current, camera: cameraRef.current},
-          true
-        );
-      }
-
-      const nextNum = boards.length + 1;
-      const fresh = createNewBoard(`ボード ${nextNum}`, options);
-      const scale = resolveBoardResolutionScale(fresh);
-      const dpi = resolveBoardDpi(fresh);
-      const firstLayerId = fresh.layers[0]?.id ?? 'layer-1';
-      await saveBoard(fresh);
-      setBoards((prev) => [fresh, ...prev]);
-      setActiveBoard(fresh);
-      setCamera(fresh.camera);
-      setActiveLayerId(firstLayerId);
-      setSelectionCustomLayerIds(fresh.layers.map((l) => l.id));
-      engine?.setWorldDensityScale(scale);
-      await engine?.loadBoard(fresh.id);
-      requestRender();
-      showToast(
-        scale > 1
-          ? `${fresh.title} を作成しました (${scale}x · ${dpi}dpi)`
-          : `${fresh.title} を作成しました`
-      );
-    },
-    [
-      boards.length,
-      clearActiveSelection,
-      commitActiveGradientDraft,
-      persistBoardMetadata,
-      requestRender,
-      showToast,
-    ]
-  );
-
-  const handleOpenBoardResolutionModal = useCallback(
-    async (boardId: string) => {
-      if (isResizingInfiniteBoard) return;
-      if (activeGradientDraftRef.current) {
-        commitActiveGradientDraft(true);
-      }
-      if (activeBoardRef.current?.id === boardId) {
-        await engineRef.current?.flushDirtyTiles();
-        persistBoardMetadata(
-          {...activeBoardRef.current, camera: cameraRef.current},
-          true
-        );
-      }
-      setBoardResizeErrorMessage(null);
-      setBoardResizeProgressLabel(null);
-      setBoardResolutionTargetId(boardId);
-    },
-    [commitActiveGradientDraft, isResizingInfiniteBoard, persistBoardMetadata]
-  );
-
-  const handleConfirmBoardResolution = useCallback(
-    async (params: {
-      boardId: string;
-      newScale: BoardResolutionScale;
-      newDpi: number;
-    }) => {
-      if (isResizingInfiniteBoard) return;
-      const target = boards.find((b) => b.id === params.boardId);
-      if (!target) return;
-
-      const isActive = activeBoardRef.current?.id === target.id;
-      const oldScale = resolveBoardResolutionScale(target);
-      const willResample = Math.abs(params.newScale - oldScale) > 1e-4;
-
-      setIsResizingInfiniteBoard(true);
-      setBoardResizeErrorMessage(null);
-      setBoardResizeProgressLabel('変換を準備しています...');
-
-      try {
-        let boardSnapshot = target;
-        if (isActive && activeBoardRef.current) {
-          if (willResample) {
-            clearActiveSelection();
-          }
-          await engineRef.current?.flushDirtyTiles();
-          boardSnapshot = {
-            ...activeBoardRef.current,
-            camera: {...cameraRef.current},
-          };
-        }
-
-        const result = await resizeInfiniteBoardResolution(boardSnapshot, {
-          newScale: params.newScale,
-          newDpi: params.newDpi,
-          onProgress: ({label}) => setBoardResizeProgressLabel(label),
-        });
-
-        setBoards((prev) =>
-          prev.map((b) =>
-            b.id === result.updatedBoard.id ? result.updatedBoard : b
-          )
-        );
-
-        if (isActive) {
-          activeBoardRef.current = result.updatedBoard;
-          activeBoardDensityScaleRef.current = params.newScale;
-          setActiveBoard(result.updatedBoard);
-          engineRef.current?.setWorldDensityScale(params.newScale);
-
-          if (result.scaleChanged) {
-            cameraRef.current = result.updatedBoard.camera;
-            setCamera(result.updatedBoard.camera);
-
-            const r = result.ratio;
-            if (rulerSettingsRef.current.initializedOnCanvas && Number.isFinite(r) && r > 0) {
-              handleUpdateRulerSettings((prev) => ({
-                ...prev,
-                centerX: prev.centerX * r,
-                centerY: prev.centerY * r,
-                ellipseRx: prev.ellipseRx * r,
-                ellipseRy: prev.ellipseRy * r,
-              }));
-            }
-
-            await engineRef.current?.loadBoard(result.updatedBoard.id);
-            persistBoardMetadata(result.updatedBoard, true);
-          }
-          requestRender();
-        }
-
-        setBoardResolutionTargetId(null);
-        setBoardResizeProgressLabel(null);
-        showToast(
-          result.scaleChanged
-            ? `「${result.updatedBoard.title}」を ${params.newScale}x · ${params.newDpi}dpi に変換しました`
-            : `「${result.updatedBoard.title}」の書き出しDPIを ${params.newDpi}dpi に更新しました`
-        );
-      } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : '描画解像度・DPIの変更中にエラーが発生しました';
-        setBoardResizeErrorMessage(msg);
-      } finally {
-        setIsResizingInfiniteBoard(false);
-        setBoardResizeProgressLabel(null);
-      }
-    },
-    [
-      boards,
-      clearActiveSelection,
-      handleUpdateRulerSettings,
-      isResizingInfiniteBoard,
-      persistBoardMetadata,
-      requestRender,
-      showToast,
-    ]
-  );
-
-  const handleRenameBoard = useCallback(
-    (boardId: string, title: string) => {
-      const target = boards.find((b) => b.id === boardId);
-      if (!target) return;
-      const updated = {...target, title, updatedAt: Date.now()};
-      if (activeBoardRef.current?.id === boardId) {
-        setActiveBoard(updated);
-      }
-      persistBoardMetadata(updated, false);
-    },
-    [boards, persistBoardMetadata]
-  );
-
-  const handleDuplicateBoard = useCallback(
-    async (boardId: string) => {
-      const source = boards.find((b) => b.id === boardId);
-      if (!source) return;
-      if (activeBoardRef.current?.id === boardId) {
-        await engineRef.current?.flushDirtyTiles();
-      }
-      const cloned = await duplicateBoard(source, `${source.title} のコピー`);
-      setBoards((prev) => [cloned, ...prev]);
-      showToast('ボードを複製しました');
-    },
-    [boards, showToast]
-  );
-
-  const handleDeleteBoard = useCallback(
-    async (boardId: string) => {
-      if (activeBoardRef.current?.id === boardId) {
-        clearActiveSelection();
-        setSelectionLayerScope('active');
-      }
-      await deleteBoard(boardId);
-      const remaining = boards.filter((b) => b.id !== boardId);
-      if (remaining.length === 0) {
-        const fresh = createNewBoard('ボード 1');
-        const firstLayerId = fresh.layers[0]?.id ?? 'layer-1';
-        await saveBoard(fresh);
-        setBoards([fresh]);
-        setActiveBoard(fresh);
-        setCamera(fresh.camera);
-        setActiveLayerId(firstLayerId);
-        setSelectionCustomLayerIds(fresh.layers.map((l) => l.id));
-        await engineRef.current?.loadBoard(fresh.id);
-        requestRender();
-      } else {
-        setBoards(remaining);
-        if (activeBoardRef.current?.id === boardId) {
-          const next = remaining[0];
-          const firstLayerId = next.layers[0]?.id ?? 'layer-1';
-          setActiveBoard(next);
-          setCamera(next.camera);
-          setActiveLayerId(firstLayerId);
-          setSelectionCustomLayerIds(next.layers.map((l) => l.id));
-          await engineRef.current?.loadBoard(next.id);
-          requestRender();
-        }
-      }
-      showToast('ボードを削除しました');
-    },
-    [boards, clearActiveSelection, requestRender, showToast]
-  );
-
-  // Offline Device-to-Device Backup Export & Import (.shiroboard)
+  // Settings & Custom Brush Migration Export / Import (.shiroboard compatible + .shirobrush)
   const triggerBlobDownload = useCallback((blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -2192,52 +1812,13 @@ export default function App({
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   }, []);
 
-  const flushActiveBoardSnapshot = useCallback(async () => {
-    if (transformSessionRef.current) {
-      commitActiveTransform(true);
-    }
-    if (activeGradientDraftRef.current) {
-      commitActiveGradientDraft(true);
-    }
-    const engine = engineRef.current;
-    const current = activeBoardRef.current;
-    if (!engine || !current) return;
-
-    await engine.flushDirtyTiles();
-    const freshThumb = engine.generateThumbnail(
-      viewportRef.current.vw,
-      viewportRef.current.vh,
-      cameraRef.current,
-      current.layers,
-      current.backgroundColor,
-      resolveBoardGridSettings(current.grid)
-    );
-    const updated: BoardRecord = {
-      ...current,
-      camera: {...cameraRef.current},
-      thumbnailDataUrl: freshThumb,
-      updatedAt: Date.now(),
-    };
-    await saveBoard(updated);
-    setActiveBoard(updated);
-    setBoards((prev) =>
-      prev
-        .map((b) => (b.id === updated.id ? updated : b))
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-    );
-  }, [commitActiveGradientDraft, commitActiveTransform]);
-
-  const handleExportAllBackup = useCallback(async () => {
+  const handleExportSettingsBackup = useCallback(async () => {
     setIsExportingBackup(true);
     try {
-      await flushActiveBoardSnapshot();
-      const [allBoards, allTiles, allCustomBrushes, allCustomBrushFolders] =
-        await Promise.all([
-          listBoards(),
-          loadAllTiles(),
-          listCustomBrushes(),
-          listCustomBrushFolders(),
-        ]);
+      const [allCustomBrushes, allCustomBrushFolders] = await Promise.all([
+        listCustomBrushes(),
+        listCustomBrushFolders(),
+      ]);
       const settings: BackupAppSettings = {
         shortcuts: shortcutsRef.current,
         dockPosition: dockPositionRef.current,
@@ -2247,110 +1828,206 @@ export default function App({
         historyLimit: historyLimitRef.current,
         customGradients: customGradientPresetsRef.current,
       };
-      const blob = packBackupArchive({
-        scope: 'full',
-        boards: allBoards,
-        tiles: allTiles,
+      const blob = packSettingsBackupArchive({
         settings,
         customBrushes: allCustomBrushes,
         customBrushFolders: allCustomBrushFolders,
       });
-      triggerBlobDownload(blob, buildBackupFilename('full'));
+      triggerBlobDownload(blob, buildSettingsBackupFilename());
       const brushSuffix =
         allCustomBrushes.length > 0
-          ? `・カスタムブラシ ${allCustomBrushes.length} 本`
+          ? `カスタムブラシ ${allCustomBrushes.length} 本と`
           : '';
       showToast(
-        `全 ${allBoards.length} 件のボード${brushSuffix}と設定を書き出しました（${formatByteSize(blob.size)}）`
+        `${brushSuffix}設定を書き出しました（${formatByteSize(blob.size)}）`
       );
     } catch {
-      showToast('バックアップの書き出しに失敗しました');
+      showToast('設定・ブラシの書き出しに失敗しました');
     } finally {
       setIsExportingBackup(false);
     }
-  }, [flushActiveBoardSnapshot, showToast, triggerBlobDownload]);
+  }, [showToast, triggerBlobDownload]);
 
-  const handleExportBoardBackup = useCallback(
-    async (boardId: string) => {
-      setExportingBoardId(boardId);
-      try {
-        if (activeBoardRef.current?.id === boardId) {
-          await flushActiveBoardSnapshot();
-        }
-        const allBoards = await listBoards();
-        const target = allBoards.find((b) => b.id === boardId);
-        if (!target) {
-          showToast('対象のボードが見つかりませんでした');
-          return;
-        }
-        const tiles = await loadBoardTiles(boardId);
-        const blob = packBackupArchive({
-          scope: 'board',
-          boards: [target],
-          tiles,
-        });
-        triggerBlobDownload(blob, buildBackupFilename('board', target.title));
-        showToast(
-          `「${target.title}」を書き出しました（${formatByteSize(blob.size)}）`
-        );
-      } catch {
-        showToast('ボードの書き出しに失敗しました');
-      } finally {
-        setExportingBoardId(null);
+  const handleImportShirobrushFile = useCallback(
+    async (file: File) => {
+      const parsed = await parseExternalBrushFile(file);
+      if (parsed.candidates.length === 0) {
+        throw new Error('取り込めるカスタムブラシが見つかりませんでした');
       }
+
+      const remainingSlots = Math.max(
+        0,
+        MAX_CUSTOM_BRUSHES - customBrushesRef.current.length
+      );
+      if (remainingSlots === 0) {
+        throw new Error(
+          `カスタムブラシの上限（${MAX_CUSTOM_BRUSHES}本）に達しています`
+        );
+      }
+
+      const folderIdMap = new Map<string, string>();
+      const foldersToCreate: CustomBrushFolder[] = [];
+      if (parsed.importedFolders && parsed.importedFolders.length > 0) {
+        const existingFolders = [...customBrushFoldersRef.current];
+        let maxOrder = existingFolders.reduce(
+          (max, f) => Math.max(max, f.sortOrder),
+          0
+        );
+        for (const importedFolder of parsed.importedFolders) {
+          const matchByIdOrName = existingFolders.find(
+            (f) => f.id === importedFolder.id || f.name === importedFolder.name
+          );
+          if (matchByIdOrName) {
+            folderIdMap.set(importedFolder.id, matchByIdOrName.id);
+          } else {
+            maxOrder += 1;
+            const created = createNewCustomBrushFolder(
+              importedFolder.name,
+              maxOrder
+            );
+            existingFolders.push(created);
+            foldersToCreate.push(created);
+            folderIdMap.set(importedFolder.id, created.id);
+          }
+        }
+      }
+
+      if (foldersToCreate.length > 0) {
+        await saveCustomBrushFoldersBatch(foldersToCreate);
+        setCustomBrushFolders((prev) => {
+          const map = new Map<string, CustomBrushFolder>();
+          for (const f of prev) map.set(f.id, f);
+          for (const f of foldersToCreate) map.set(f.id, f);
+          return Array.from(map.values()).sort(
+            (a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt
+          );
+        });
+      }
+
+      const targets = parsed.candidates.slice(0, remainingSlots);
+      const baseSortOrder =
+        customBrushesRef.current.reduce(
+          (max, b) => Math.max(max, b.sortOrder),
+          0
+        ) + 1;
+
+      const records: CustomBrushRecord[] = [];
+      for (let i = 0; i < targets.length; i++) {
+        const cand = targets[i];
+        const rawFolderId = cand.brush.folderId ?? null;
+        const resolvedFolderId = rawFolderId
+          ? folderIdMap.get(rawFolderId) ?? null
+          : null;
+        const finalized = await finalizeImportCandidate(
+          cand,
+          baseSortOrder + i,
+          resolvedFolderId
+        );
+        const assets: CustomBrushRuntimeAssets = {
+          tipCanvas: finalized.tipCanvas,
+          grainCanvas: finalized.grainCanvas,
+        };
+        const recordWithPreview = finalized.record.previewDataUrl
+          ? finalized.record
+          : {
+              ...finalized.record,
+              previewDataUrl: renderCustomBrushStrokePreviewDataUrl(
+                finalized.record,
+                assets
+              ),
+            };
+        brushAssetCacheRef.current.setDirect(
+          recordWithPreview.id,
+          recordWithPreview.tipBlob,
+          recordWithPreview.grainBlob,
+          assets
+        );
+        engineRef.current?.invalidateCustomBrushCache(recordWithPreview.id);
+        records.push(recordWithPreview);
+      }
+
+      await saveCustomBrushesBatch(records);
+      setCustomBrushes((prev) => {
+        const merged = [...prev, ...records];
+        merged.sort(
+          (a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt
+        );
+        return merged;
+      });
+
+      const folderSuffix =
+        foldersToCreate.length > 0
+          ? `（フォルダ ${foldersToCreate.length} 件を作成）`
+          : '';
+      showToast(
+        `${records.length} 本のカスタムブラシを取り込みました${folderSuffix}`
+      );
     },
-    [flushActiveBoardSnapshot, showToast, triggerBlobDownload]
+    [showToast]
   );
 
-  const handleConfirmImportBackup = useCallback(
+  const handleConfirmImportMigration = useCallback(
     async (
       file: File,
       preview: BackupPreview,
-      mode: BackupImportMode,
-      applySettings: boolean
+      selection: SettingsMigrationSelection
     ) => {
-      if (boardSaveTimerRef.current !== null) {
-        window.clearTimeout(boardSaveTimerRef.current);
-        boardSaveTimerRef.current = null;
-      }
-      if (mode === 'merge') {
-        await flushActiveBoardSnapshot();
-      }
-
-      const {
-        boards: importedBoards,
-        tiles: importedTiles,
-        customBrushes: importedCustomBrushes,
-        customBrushFolders: importedCustomBrushFolders,
-      } = prepareImportRecords(file, preview, mode);
-
-      await importBoardsAndTiles(importedBoards, importedTiles, mode);
+      const importedSummary: string[] = [];
 
       if (
-        preview.scope === 'full' &&
-        (importedCustomBrushes.length > 0 ||
-          importedCustomBrushFolders.length > 0 ||
-          mode === 'replace')
+        selection.importBrushes &&
+        (preview.customBrushCount > 0 ||
+          preview.customBrushFolderCount > 0 ||
+          selection.brushMode === 'replace')
       ) {
-        await importCustomBrushFoldersToDb(importedCustomBrushFolders, mode);
-        await importCustomBrushesToDb(importedCustomBrushes, mode);
+        const {
+          customBrushes: importedCustomBrushes,
+          customBrushFolders: importedCustomBrushFolders,
+        } = prepareBrushImportRecords(file, preview, selection.brushMode);
+
+        await importCustomBrushFoldersToDb(
+          importedCustomBrushFolders,
+          selection.brushMode
+        );
+        await importCustomBrushesToDb(
+          importedCustomBrushes,
+          selection.brushMode
+        );
+
         const [refreshedBrushes, refreshedFolders] = await Promise.all([
           listCustomBrushes(),
           listCustomBrushFolders(),
         ]);
         brushAssetCacheRef.current.clear();
         setCustomBrushFolders(refreshedFolders);
-        setCustomBrushes(refreshedBrushes);
+
+        const hydrated = await Promise.all(
+          refreshedBrushes.map(async (brush) => {
+            const assets = await brushAssetCacheRef.current.ensureLoaded(brush);
+            if (!brush.previewDataUrl) {
+              return {
+                ...brush,
+                previewDataUrl: renderCustomBrushStrokePreviewDataUrl(
+                  brush,
+                  assets
+                ),
+              };
+            }
+            return brush;
+          })
+        );
+        setCustomBrushes(hydrated);
+
         if (
           activeCustomBrushIdRef.current &&
-          !refreshedBrushes.some((b) => b.id === activeCustomBrushIdRef.current)
+          !hydrated.some((b) => b.id === activeCustomBrushIdRef.current)
         ) {
           activeCustomBrushIdRef.current = null;
           setActiveCustomBrushId(null);
         }
         if (
           lastCreativeCustomBrushIdRef.current &&
-          !refreshedBrushes.some(
+          !hydrated.some(
             (b) =>
               b.id === lastCreativeCustomBrushIdRef.current &&
               b.engineKind !== 'eraser'
@@ -2364,7 +2041,7 @@ export default function App({
         }
         if (
           lastEraserCustomBrushIdRef.current &&
-          !refreshedBrushes.some(
+          !hydrated.some(
             (b) =>
               b.id === lastEraserCustomBrushIdRef.current &&
               b.engineKind === 'eraser'
@@ -2375,121 +2052,103 @@ export default function App({
           lastEraserWasCustomRef.current = false;
           setLastEraserWasCustom(false);
         }
-        for (const b of refreshedBrushes) {
-          void brushAssetCacheRef.current.ensureLoaded(b);
-        }
+
+        importedSummary.push(`ブラシ ${importedCustomBrushes.length} 本`);
       }
 
-      if (applySettings && preview.settings) {
-        setShortcuts(preview.settings.shortcuts);
-        saveShortcuts(preview.settings.shortcuts);
+      if (preview.settings) {
+        const s = preview.settings;
 
-        setDockPosition(preview.settings.dockPosition);
-        try {
-          window.localStorage.setItem(
-            DOCK_POS_STORAGE_KEY,
-            preview.settings.dockPosition
-          );
-        } catch {
-          // ignore storage errors
+        if (selection.shortcuts) {
+          setShortcuts(s.shortcuts);
+          saveShortcuts(s.shortcuts);
+          importedSummary.push('ショートカット');
         }
 
-        setStylusOnlyMode(preview.settings.stylusOnlyMode);
-        try {
-          window.localStorage.setItem(
-            STYLUS_ONLY_STORAGE_KEY,
-            String(preview.settings.stylusOnlyMode)
-          );
-        } catch {
-          // ignore storage errors
+        if (selection.dockPosition) {
+          setDockPosition(s.dockPosition);
+          try {
+            window.localStorage.setItem(DOCK_POS_STORAGE_KEY, s.dockPosition);
+          } catch {
+            // ignore storage errors
+          }
+          importedSummary.push('ドック位置');
         }
 
-        if (preview.settings.globalPressure) {
-          setGlobalPressure(preview.settings.globalPressure);
-          globalPressureRef.current = preview.settings.globalPressure;
-          saveGlobalPressureToStorage(preview.settings.globalPressure);
+        if (selection.stylusOnlyMode) {
+          setStylusOnlyMode(s.stylusOnlyMode);
+          try {
+            window.localStorage.setItem(
+              STYLUS_ONLY_STORAGE_KEY,
+              String(s.stylusOnlyMode)
+            );
+          } catch {
+            // ignore storage errors
+          }
+          importedSummary.push('ペン専用モード');
         }
 
-        if (preview.settings.historyLimit !== undefined) {
-          const importedLimit = normalizeHistoryLimit(
-            preview.settings.historyLimit
-          );
+        if (selection.globalPressure && s.globalPressure) {
+          setGlobalPressure(s.globalPressure);
+          globalPressureRef.current = s.globalPressure;
+          saveGlobalPressureToStorage(s.globalPressure);
+          importedSummary.push('筆圧カーブ');
+        }
+
+        if (selection.historyLimit && s.historyLimit !== undefined) {
+          const importedLimit = normalizeHistoryLimit(s.historyLimit);
           historyLimitRef.current = importedLimit;
           setHistoryLimit(importedLimit);
           saveHistoryLimitToStorage(importedLimit);
           engineRef.current?.setHistoryLimit(importedLimit);
+          importedSummary.push('履歴上限');
         }
 
-        if (preview.settings.toolBrushProfiles) {
-          toolProfilesRef.current = preview.settings.toolBrushProfiles;
-          saveToolProfilesToStorage(preview.settings.toolBrushProfiles);
+        if (selection.toolBrushProfiles && s.toolBrushProfiles) {
+          toolProfilesRef.current = s.toolBrushProfiles;
+          saveToolProfilesToStorage(s.toolBrushProfiles);
           const curKey = getBrushProfileKey(
             activeToolRef.current,
             brushSettingsRef.current.penVariant
           );
           if (curKey) {
-            const prof = preview.settings.toolBrushProfiles[curKey];
+            const prof = s.toolBrushProfiles[curKey];
             setBrushSettings((prev) => ({
               ...prev,
               ...prof,
             }));
           }
+          importedSummary.push('ツールプロファイル');
         }
 
         if (
-          preview.settings.customGradients &&
-          preview.settings.customGradients.length > 0
+          selection.customGradients &&
+          s.customGradients &&
+          s.customGradients.length > 0
         ) {
-          const importedGrads = preview.settings.customGradients;
+          const importedGrads = s.customGradients;
           setCustomGradientPresets((prev) => {
-            const next =
-              mode === 'replace'
-                ? importedGrads
-                : [
-                    ...importedGrads.filter(
-                      (g) => !prev.some((existing) => existing.id === g.id)
-                    ),
-                    ...prev,
-                  ].slice(0, MAX_CUSTOM_GRADIENT_PRESETS);
+            const next = [
+              ...importedGrads.filter(
+                (g) => !prev.some((existing) => existing.id === g.id)
+              ),
+              ...prev,
+            ].slice(0, MAX_CUSTOM_GRADIENT_PRESETS);
             customGradientPresetsRef.current = next;
             saveCustomGradientPresets(next);
             return next;
           });
+          importedSummary.push(
+            `グラデーション ${importedGrads.length} 件`
+          );
         }
       }
 
-      const refreshedBoards = await listBoards();
-      const firstImportedId = importedBoards[0]?.id;
-      const targetBoard =
-        refreshedBoards.find((b) => b.id === firstImportedId) ??
-        refreshedBoards[0];
-
-      setBoards(refreshedBoards);
-      if (targetBoard) {
-        const firstLayerId = targetBoard.layers[0]?.id ?? 'layer-1';
-        clearActiveSelection();
-        setSelectionLayerScope('active');
-        setActiveBoard(targetBoard);
-        setCamera(targetBoard.camera);
-        setActiveLayerId(firstLayerId);
-        setSelectionCustomLayerIds(targetBoard.layers.map((l) => l.id));
-        await engineRef.current?.loadBoard(targetBoard.id);
-        requestRender();
+      if (importedSummary.length > 0) {
+        showToast(`${importedSummary.join('・')}を復元しました`);
       }
-
-      const brushSuffix =
-        importedCustomBrushes.length > 0
-          ? `・ブラシ ${importedCustomBrushes.length} 本`
-          : '';
-      const settingsSuffix =
-        applySettings && preview.settings ? '（設定も反映）' : '';
-      showToast(
-        mode === 'replace'
-          ? `${importedBoards.length} 件のボード${brushSuffix}でデータを復元しました${settingsSuffix}`
-          : `${importedBoards.length} 件のボード${brushSuffix}を追加取り込みしました${settingsSuffix}`
-      );
     },
-    [clearActiveSelection, flushActiveBoardSnapshot, requestRender, showToast]
+    [showToast]
   );
 
   // Load saved custom brushes & folders from IndexedDB on startup & preload runtime canvases
@@ -2577,7 +2236,7 @@ export default function App({
     setSelectionCustomLayerIds((prev) =>
       prev.includes(newLayer.id) ? prev : [...prev, newLayer.id]
     );
-    if (isSketchbook && activeBookRef.current && engineRef.current) {
+    if (activeBookRef.current && engineRef.current) {
       setMemoryAdvisory(
         computeSketchbookMemoryAdvisory({
           pageWidth: activeBookRef.current.pageWidth,
@@ -2593,7 +2252,6 @@ export default function App({
   }, [
     commitActiveTransform,
     effectiveMaxLayers,
-    isSketchbook,
     isTouchDevice,
     requestRender,
     scheduleBoardSave,
@@ -2644,11 +2302,7 @@ export default function App({
         nextLayers[Math.min(targetIdx, nextLayers.length - 1)] ?? nextLayers[0];
 
       engineRef.current?.deleteLayerTiles(id);
-      if (isSketchbook) {
-        void deleteSketchbookLayerTiles(board.id, id);
-      } else {
-        void deleteBoardLayerTiles(board.id, id);
-      }
+      void deleteSketchbookLayerTiles(board.id, id);
 
       const updated: BoardRecord = {
         ...board,
@@ -2683,7 +2337,7 @@ export default function App({
             : [];
       });
 
-      if (isSketchbook && activeBookRef.current && engineRef.current) {
+      if (activeBookRef.current && engineRef.current) {
         setMemoryAdvisory(
           computeSketchbookMemoryAdvisory({
             pageWidth: activeBookRef.current.pageWidth,
@@ -2703,7 +2357,6 @@ export default function App({
       clearActiveSelection,
       clearImageQueue,
       deleteSketchbookLayerTiles,
-      isSketchbook,
       isTouchDevice,
       requestRender,
       scheduleBoardSave,
@@ -2733,11 +2386,7 @@ export default function App({
 
       engine.mergeLayerDown(upper.id, lower.id, upper.visible ? upper.opacity : 0);
       engine.deleteLayerTiles(upper.id);
-      if (isSketchbook) {
-        void deleteSketchbookLayerTiles(board.id, upper.id);
-      } else {
-        void deleteBoardLayerTiles(board.id, upper.id);
-      }
+      void deleteSketchbookLayerTiles(board.id, upper.id);
 
       const nextLayers = reindexLayers(
         board.layers.filter((l) => l.id !== upper.id)
@@ -2756,7 +2405,7 @@ export default function App({
       );
       scheduleBoardSave(updated, true);
 
-      if (isSketchbook && activeBookRef.current) {
+      if (activeBookRef.current) {
         setMemoryAdvisory(
           computeSketchbookMemoryAdvisory({
             pageWidth: activeBookRef.current.pageWidth,
@@ -2775,7 +2424,6 @@ export default function App({
       clearImageQueue,
       commitActiveTransform,
       deleteSketchbookLayerTiles,
-      isSketchbook,
       isTouchDevice,
       requestRender,
       scheduleBoardSave,
@@ -3731,8 +3379,8 @@ export default function App({
       const targets = resolveEditableSelectionTargets();
       if (targets.length === 0) return;
 
-      let sourceTitle = board.title?.trim() || 'ボード';
-      if (isSketchbook && activeBookRef.current) {
+      let sourceTitle = board.title?.trim() || 'スケッチブック';
+      if (activeBookRef.current) {
         const book = activeBookRef.current;
         const pageIndex = book.pageIds.indexOf(board.id);
         const pageNum = pageIndex >= 0 ? pageIndex + 1 : 1;
@@ -3747,7 +3395,7 @@ export default function App({
         mode,
         {
           title: sourceTitle,
-          mode: appMode,
+          mode: 'sketchbook',
         }
       );
       if (!extracted) {
@@ -3791,9 +3439,7 @@ export default function App({
       }
     },
     [
-      appMode,
       commitActiveTransform,
-      isSketchbook,
       requestRender,
       resolveEditableSelectionTargets,
       showToast,
@@ -3886,7 +3532,7 @@ export default function App({
         // Cross-board / cross-book / cross-page / external OS clipboard:
         // Place at viewport center (clamped onto page bounds in ShiroBook),
         // and non-destructively shrink ONLY when larger than the visible canvas/page.
-        const book = isSketchbook ? activeBookRef.current : null;
+        const book = activeBookRef.current;
         if (book) {
           const marginX = Math.min(book.pageWidth * 0.15, 64);
           const marginY = Math.min(book.pageHeight * 0.15, 64);
@@ -3963,7 +3609,7 @@ export default function App({
       );
       return true;
     },
-    [commitActiveTransform, isSketchbook, requestRender, showToast]
+    [commitActiveTransform, requestRender, showToast]
   );
 
   const handlePasteFromOsClipboard = useCallback(async () => {
@@ -4230,7 +3876,12 @@ export default function App({
       if (valid.length === 0) {
         for (let i = 0; i < files.length; i++) {
           const f = files[i];
-          if (f && f.name.toLowerCase().endsWith('.shiroboard')) {
+          const lowerName = f?.name.toLowerCase() ?? '';
+          if (
+            f &&
+            (lowerName.endsWith('.shiroboard') ||
+              lowerName.endsWith('.shirobrush'))
+          ) {
             setPendingImportFile(f);
             setShowDataTransferModal(true);
             return;
@@ -5873,7 +5524,7 @@ export default function App({
   const updateCamera = useCallback(
     (next: CameraState) => {
       let resolved = next;
-      if (isSketchbook && activeBookRef.current) {
+      if (activeBookRef.current) {
         resolved = clampCameraToPageBounds(
           next,
           {
@@ -5887,11 +5538,8 @@ export default function App({
       cameraRef.current = resolved;
       setCamera(resolved);
       requestRender();
-      if (!isSketchbook && activeBoardRef.current) {
-        scheduleBoardSave({...activeBoardRef.current, camera: resolved}, false);
-      }
     },
-    [isSketchbook, requestRender, scheduleBoardSave]
+    [requestRender]
   );
 
   const handleZoomStep = useCallback(
@@ -5921,7 +5569,7 @@ export default function App({
   }, [updateCamera]);
 
   const handleResetView = useCallback(() => {
-    if (isSketchbook && activeBookRef.current) {
+    if (activeBookRef.current) {
       const liveVw = Math.max(
         1,
         Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
@@ -5935,8 +5583,8 @@ export default function App({
       );
       return;
     }
-    updateCamera(createDefaultCamera(activeBoardDensityScaleRef.current));
-  }, [isSketchbook, updateCamera]);
+    updateCamera(createDefaultCamera());
+  }, [updateCamera]);
 
   // Undo / Redo actions + Progressive Auto-Repeat (Keyboard & Dock Buttons)
   const historyRepeatRef = useRef<{
@@ -6093,7 +5741,6 @@ export default function App({
       if (
         showShortcutModalRef.current ||
         showDataTransferModalRef.current ||
-        showShiroBookMigrationModalRef.current ||
         showBrushStudioModalRef.current ||
         showImageTrimModalRef.current
       ) {
@@ -6347,7 +5994,7 @@ export default function App({
       }
 
       // 5b) Sketchbook Page Flip Shortcuts (PageUp / PageDown)
-      if (isSketchbook && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === 'PageDown') {
           e.preventDefault();
           void handleNextSketchbookPage();
@@ -6434,7 +6081,6 @@ export default function App({
         isOverlayBlockingRef.current ||
         showShortcutModalRef.current ||
         showDataTransferModalRef.current ||
-        showShiroBookMigrationModalRef.current ||
         showBrushStudioModalRef.current ||
         showImageTrimModalRef.current
       ) {
@@ -6770,7 +6416,7 @@ export default function App({
         setIsActivelyDrawing(false);
       }
 
-      if (isSketchbook && activeTouches.length === 3) {
+      if (activeTouches.length === 3) {
         const avgX =
           activeTouches.reduce((sum, p) => sum + p.x, 0) / activeTouches.length;
         const avgY =
@@ -7056,19 +6702,10 @@ export default function App({
     strokeGuideSessionRef.current = guideSession;
     const symmetryTransforms = getActiveSymmetryTransforms(currentRuler);
 
-    const densityScale = activeBoardDensityScaleRef.current;
-    const effectiveBrushSettings =
-      densityScale === 1
-        ? brushSettingsRef.current
-        : {
-            ...brushSettingsRef.current,
-            size: brushSettingsRef.current.size * densityScale,
-          };
-
     engine.beginStroke(
       activeLayerIdRef.current,
       tool,
-      effectiveBrushSettings,
+      brushSettingsRef.current,
       initialWorld,
       pressure,
       {
@@ -7173,7 +6810,7 @@ export default function App({
             activeGuide,
             worldPos,
             cam.zoom,
-            brushSettingsRef.current.size * activeBoardDensityScaleRef.current
+            brushSettingsRef.current.size
           );
           for (let k = 0; k < constrainedPts.length; k++) {
             engine.continueStroke(constrainedPts[k], pressure, {
@@ -7325,7 +6962,7 @@ export default function App({
     }
 
     if (state.mode === 'gesture') {
-      if (isSketchbook && threeFingerSwipeRef.current) {
+      if (threeFingerSwipeRef.current) {
         const activeTouches = getActiveTouchPointers();
         if (activeTouches.length >= 3) {
           const avgX =
@@ -7865,18 +7502,10 @@ export default function App({
         const symTransforms = getActiveSymmetryTransforms(
           rulerSettingsRef.current
         );
-        const densityScale = activeBoardDensityScaleRef.current;
-        const effectiveBrushSettings =
-          densityScale === 1
-            ? brushSettingsRef.current
-            : {
-                ...brushSettingsRef.current,
-                size: brushSettingsRef.current.size * densityScale,
-              };
         engineRef.current?.commitStraightLineStroke(
           draft.layerId,
           draft.tool,
-          effectiveBrushSettings,
+          brushSettingsRef.current,
           draft.startWorld,
           finalRes.end,
           {
@@ -8461,12 +8090,11 @@ export default function App({
       {/* Unified Single-Edge Studio Dock (Other 3 Edges Completely Open) */}
       {!isSelectingCrop && activeBoard && (
         <UnifiedEdgeDock
-          appMode={appMode}
           maxLayers={effectiveMaxLayers}
-          memoryAdvisory={isSketchbook ? memoryAdvisory : null}
-          storageLabel={isSketchbook ? storageStatus.label : undefined}
+          memoryAdvisory={memoryAdvisory}
+          storageLabel={storageStatus.label}
           sketchbookPager={
-            isSketchbook && activeBook && activePage
+            activeBook && activePage
               ? {
                   bookTitle: activeBook.title,
                   pageWidth: activeBook.pageWidth,
@@ -8494,28 +8122,8 @@ export default function App({
                 }
               : undefined
           }
-          boardResolutionScale={
-            !isSketchbook ? activeBoardDensityScale : undefined
-          }
-          boardDpi={
-            !isSketchbook && activeBoard
-              ? resolveBoardDpi(activeBoard)
-              : undefined
-          }
-          onOpenBoardResolutionModal={
-            !isSketchbook && activeBoard
-              ? () => void handleOpenBoardResolutionModal(activeBoard.id)
-              : undefined
-          }
           onMergeLayerDown={handleMergeLayerDown}
-          onSwitchAppMode={onSwitchAppMode}
           onPasteFromOsClipboard={() => void handlePasteFromOsClipboard()}
-          externalShiroBookUrl={externalShiroBookUrl}
-          onOpenShiroBookMigrationGuide={
-            isSketchbook
-              ? () => setShowShiroBookMigrationModal(true)
-              : undefined
-          }
           dockPosition={dockPosition}
           isCollapsed={isDockCollapsed}
           isActivelyDrawing={isActivelyDrawing}
@@ -8621,203 +8229,93 @@ export default function App({
         />
       )}
 
-      {/* Transition-period banner when external standalone ShiroBook URL is active */}
-      {isSketchbook &&
-        externalShiroBookUrl &&
-        !migrationBannerDismissed &&
-        !isSelectingCrop && (
-          <div
-            className={`fixed left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-24px)] ${
-              dockPosition === 'top' ? 'bottom-3' : 'top-3'
-            }`}
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-2 rounded-xl border border-zinc-200 bg-white/95 backdrop-blur-md px-3 py-1.5 shadow-lg text-xs text-zinc-700">
-              <span className="truncate font-medium text-zinc-900">
-                ShiroBook は独立版へ移行しました
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowShiroBookMigrationModal(true)}
-                className="min-h-[32px] px-2.5 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] font-medium text-zinc-800 whitespace-nowrap shrink-0 transition-colors"
-              >
-                移行ガイド
-              </button>
-              <a
-                href={externalShiroBookUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[32px] px-2.5 inline-flex items-center gap-1 rounded-lg bg-zinc-900 text-white hover:bg-zinc-800 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
-              >
-                <span>開く</span>
-                <ExternalLink className="w-3 h-3 shrink-0" />
-              </a>
-              <button
-                type="button"
-                onClick={() => setMigrationBannerDismissed(true)}
-                aria-label="移行案内を閉じる"
-                className="w-7 h-7 flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 shrink-0 transition-colors"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
+      {/* Multi-Book Drawer + OS Storage, Resize Modal & Page Overview */}
+      <SketchbookDrawer
+        isOpen={showBoardDrawer}
+        books={sketchbooks}
+        activeBookId={activeBook?.id ?? ''}
+        viewportWidth={viewport.vw}
+        viewportHeight={viewport.vh}
+        storageStatus={storageStatus}
+        storageBusyMessage={storageBusyMessage}
+        onClose={() => setShowBoardDrawer(false)}
+        onSelectBook={(id) => void handleSelectSketchbook(id)}
+        onCreateBook={(params) => void handleCreateSketchbook(params)}
+        onRequestResizeBook={(id) => void handleOpenResizeSketchbook(id)}
+        onRenameBook={(id, title) => void handleRenameSketchbook(id, title)}
+        onDeleteBook={(id) => void handleDeleteSketchbook(id)}
+        onConnectOsFolder={() => void handleConnectOsFolder()}
+        onReconnectOsFolder={() => void handleReconnectOsFolder()}
+        onDisconnectOsFolder={() => void handleDisconnectOsFolder()}
+        onExportBookArchive={() => void handleExportBookArchive()}
+        onImportBookArchive={(file) => void handleImportBookArchive(file)}
+        onPrintBookPdf={() => void handlePrintBookPdf()}
+        onOpenSettingsMigration={() => {
+          setPendingImportFile(null);
+          setShowDataTransferModal(true);
+        }}
+      />
 
-      {/* Multi-Board Drawer (ShiroBoard) OR Multi-Book Drawer + OS Storage (ShiroBook) */}
-      {isSketchbook ? (
-        <>
-          <SketchbookDrawer
-            isOpen={showBoardDrawer}
-            books={sketchbooks}
-            activeBookId={activeBook?.id ?? ''}
-            viewportWidth={viewport.vw}
-            viewportHeight={viewport.vh}
-            storageStatus={storageStatus}
-            storageBusyMessage={storageBusyMessage}
-            onClose={() => setShowBoardDrawer(false)}
-            onSelectBook={(id) => void handleSelectSketchbook(id)}
-            onCreateBook={(params) => void handleCreateSketchbook(params)}
-            onRequestResizeBook={(id) => void handleOpenResizeSketchbook(id)}
-            onRenameBook={(id, title) => void handleRenameSketchbook(id, title)}
-            onDeleteBook={(id) => void handleDeleteSketchbook(id)}
-            onConnectOsFolder={() => void handleConnectOsFolder()}
-            onReconnectOsFolder={() => void handleReconnectOsFolder()}
-            onDisconnectOsFolder={() => void handleDisconnectOsFolder()}
-            onExportBookArchive={() => void handleExportBookArchive()}
-            onImportBookArchive={(file) => void handleImportBookArchive(file)}
-            onPrintBookPdf={() => void handlePrintBookPdf()}
-            onSwitchToInfiniteBoard={() => onSwitchAppMode?.('board')}
-            externalShiroBookUrl={externalShiroBookUrl}
-            onOpenMigrationGuide={() => setShowShiroBookMigrationModal(true)}
-          />
+      <SketchbookResizeModal
+        isOpen={Boolean(resizeTargetBookId)}
+        book={
+          resizeTargetBookId
+            ? sketchbooks.find((b) => b.id === resizeTargetBookId) ?? null
+            : null
+        }
+        viewportWidth={viewport.vw}
+        viewportHeight={viewport.vh}
+        isProcessing={isResizingBook}
+        progressLabel={resizeProgressLabel}
+        errorMessage={resizeErrorMessage}
+        onClose={() => {
+          if (!isResizingBook) {
+            setResizeTargetBookId(null);
+            setResizeErrorMessage(null);
+          }
+        }}
+        onConfirmResize={(params) =>
+          void handleConfirmResizeSketchbook(params)
+        }
+      />
 
-          <ShiroBookMigrationModal
-            isOpen={showShiroBookMigrationModal}
-            externalUrl={externalShiroBookUrl}
-            books={sketchbooks}
-            activeBookId={activeBook?.id ?? ''}
-            storageStatus={storageStatus}
-            storageBusyMessage={storageBusyMessage}
-            customBrushesCount={customBrushes.length}
-            isExportingBrushes={isExportingMigrationBrushes}
-            onClose={() => setShowShiroBookMigrationModal(false)}
-            onExportBookArchive={(bookId) =>
-              void handleExportBookArchive(bookId)
-            }
-            onExportAllCustomBrushes={() =>
-              void handleExportAllCustomBrushesForMigration()
-            }
-            onOpenBackupModal={() => {
-              setPendingImportFile(null);
-              setShowDataTransferModal(true);
-            }}
-          />
-
-          <SketchbookResizeModal
-            isOpen={Boolean(resizeTargetBookId)}
-            book={
-              resizeTargetBookId
-                ? sketchbooks.find((b) => b.id === resizeTargetBookId) ?? null
-                : null
-            }
-            viewportWidth={viewport.vw}
-            viewportHeight={viewport.vh}
-            isProcessing={isResizingBook}
-            progressLabel={resizeProgressLabel}
-            errorMessage={resizeErrorMessage}
-            onClose={() => {
-              if (!isResizingBook) {
-                setResizeTargetBookId(null);
-                setResizeErrorMessage(null);
-              }
-            }}
-            onConfirmResize={(params) =>
-              void handleConfirmResizeSketchbook(params)
-            }
-          />
-
-          {activeBook && activePage && (
-            <PageOverviewModal
-              isOpen={showPageOverview}
-              book={activeBook}
-              activePageId={activePage.id}
-              activePageThumbnail={activePage.thumbnailDataUrl}
-              adapter={storageAdapterRef.current}
-              onClose={() => setShowPageOverview(false)}
-              onSelectPage={(pid) => void handleGoToSketchbookPage(pid)}
-              onAddPageAtEnd={() => void handleAddSketchbookPageAtEnd()}
-              onInsertPageAfter={(pid) =>
-                void handleInsertSketchbookPageAfter(pid)
-              }
-              onDuplicatePage={(pid) => void handleDuplicateSketchbookPage(pid)}
-              onDeletePage={(pid) => void handleDeleteSketchbookPage(pid)}
-              onReorderPages={(fromIdx, toIdx) =>
-                void handleReorderSketchbookPages(fromIdx, toIdx)
-              }
-            />
-          )}
-        </>
-      ) : (
-        <>
-          <BoardLibraryDrawer
-            isOpen={showBoardDrawer}
-            boards={boards}
-            activeBoardId={activeBoard?.id ?? ''}
-            isExportingBackup={isExportingBackup}
-            exportingBoardId={exportingBoardId}
-            onClose={() => setShowBoardDrawer(false)}
-            onSelectBoard={(id) => void handleSelectBoard(id)}
-            onCreateBoard={(opts) => void handleCreateBoard(opts)}
-            onRequestResizeBoard={(id) =>
-              void handleOpenBoardResolutionModal(id)
-            }
-            onRenameBoard={handleRenameBoard}
-            onDuplicateBoard={(id) => void handleDuplicateBoard(id)}
-            onDeleteBoard={(id) => void handleDeleteBoard(id)}
-            onExportAllBackup={() => void handleExportAllBackup()}
-            onExportBoardBackup={(id) => void handleExportBoardBackup(id)}
-            onOpenDataTransfer={() => {
-              setPendingImportFile(null);
-              setShowDataTransferModal(true);
-            }}
-          />
-
-          <BoardResolutionModal
-            isOpen={Boolean(boardResolutionTargetId)}
-            board={
-              boardResolutionTargetId
-                ? boards.find((b) => b.id === boardResolutionTargetId) ?? null
-                : null
-            }
-            isProcessing={isResizingInfiniteBoard}
-            progressLabel={boardResizeProgressLabel}
-            errorMessage={boardResizeErrorMessage}
-            onClose={() => {
-              if (!isResizingInfiniteBoard) {
-                setBoardResolutionTargetId(null);
-                setBoardResizeErrorMessage(null);
-              }
-            }}
-            onConfirm={(params) => void handleConfirmBoardResolution(params)}
-          />
-        </>
+      {activeBook && activePage && (
+        <PageOverviewModal
+          isOpen={showPageOverview}
+          book={activeBook}
+          activePageId={activePage.id}
+          activePageThumbnail={activePage.thumbnailDataUrl}
+          adapter={storageAdapterRef.current}
+          onClose={() => setShowPageOverview(false)}
+          onSelectPage={(pid) => void handleGoToSketchbookPage(pid)}
+          onAddPageAtEnd={() => void handleAddSketchbookPageAtEnd()}
+          onInsertPageAfter={(pid) =>
+            void handleInsertSketchbookPageAfter(pid)
+          }
+          onDuplicatePage={(pid) => void handleDuplicateSketchbookPage(pid)}
+          onDeletePage={(pid) => void handleDeleteSketchbookPage(pid)}
+          onReorderPages={(fromIdx, toIdx) =>
+            void handleReorderSketchbookPages(fromIdx, toIdx)
+          }
+        />
       )}
 
-      {/* Device-to-Device Backup Export / Import Modal */}
+      {/* Settings & Custom Brush Migration Modal (.shiroboard compatible / .shirobrush) */}
       <DataTransferModal
         isOpen={showDataTransferModal}
         initialFile={pendingImportFile}
-        existingBoardCount={boards.length}
         existingCustomBrushCount={customBrushes.length}
         existingCustomBrushFolderCount={customBrushFolders.length}
         isExporting={isExportingBackup}
+        isExportingBrushes={isExportingMigrationBrushes}
         onClose={() => {
           setShowDataTransferModal(false);
           setPendingImportFile(null);
         }}
-        onExportAll={handleExportAllBackup}
-        onConfirmImport={handleConfirmImportBackup}
+        onExportSettingsBackup={handleExportSettingsBackup}
+        onExportCustomBrushes={handleExportAllCustomBrushesForMigration}
+        onImportShirobrushFile={handleImportShirobrushFile}
+        onConfirmImport={handleConfirmImportMigration}
       />
 
       {/* Custom Brush Studio & Multi-Format Importer Modal */}
@@ -8878,17 +8376,9 @@ export default function App({
           camera={camera}
           layers={activeBoard.layers}
           engine={engineRef.current}
-          isBoundedPage={isSketchbook}
-          pageDpi={
-            isSketchbook
-              ? activeBook
-                ? resolveBookDpi(activeBook)
-                : undefined
-              : activeBoard
-                ? resolveBoardDpi(activeBoard)
-                : undefined
-          }
-          defaultExportScale={!isSketchbook ? activeBoardDensityScale : 2}
+          isBoundedPage={true}
+          pageDpi={activeBook ? resolveBookDpi(activeBook) : undefined}
+          defaultExportScale={2}
           onChangeScope={setExportScope}
           onStartCropSelection={handleStartCropSelection}
           onClose={() => setShowExportModal(false)}

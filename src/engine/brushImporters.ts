@@ -1511,7 +1511,7 @@ export function buildShirobrushFilename(
         .slice(0, 28) || 'custom-brush';
     return `${safe}.shirobrush`;
   }
-  return `shiroboard-brushes-${brushes.length}-${ymd}.shirobrush`;
+  return `shirobook-brushes-${brushes.length}-${ymd}.shirobrush`;
 }
 
 async function parseShirobrushFile(

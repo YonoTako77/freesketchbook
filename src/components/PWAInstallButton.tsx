@@ -72,7 +72,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
             <div className="w-full max-w-sm rounded-2xl bg-white border border-zinc-200 p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
                 <h3 className="text-sm font-semibold text-zinc-900">
-                  iPhone / iPad にアプリとして追加
+                  iPhone / iPad に ShiroBook を追加
                 </h3>
                 <button
                   type="button"

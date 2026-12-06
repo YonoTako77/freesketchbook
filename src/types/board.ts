@@ -171,6 +171,15 @@ export interface TileRecord {
   updatedAt: number;
 }
 
+export function makeTileDbKey(
+  boardId: string,
+  layerId: LayerId,
+  tx: number,
+  ty: number
+): string {
+  return `${boardId}:${layerId}:${tx}:${ty}`;
+}
+
 export interface CropRectScreen {
   x: number;
   y: number;

@@ -1,4 +1,4 @@
-name: Deploy ShiroBoard to GitHub Pages
+name: Deploy ShiroBook to GitHub Pages
 
 # Only allow pushes to the default main branch or manual owner dispatch.
 # Pull requests (including external forks) are intentionally excluded so
@@ -61,7 +61,6 @@ jobs:
       - name: Build production PWA bundle
         env:
           VITE_BASE_PATH: ${{ steps.pages.outputs.base_path || '/' }}
-          VITE_SHIROBOOK_URL: ${{ vars.VITE_SHIROBOOK_URL || '' }}
           DISABLE_HMR: "true"
         run: npm run build
 

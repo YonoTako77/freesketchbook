@@ -1,9 +1,8 @@
-import React, {useCallback, useEffect, useState} from 'react';
+import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
-import {AppMode, detectAppModeFromLocation} from './types/sketchbook';
 
 // Register Service Worker for offline-first PWA support with focus/visibility update checks
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -35,48 +34,8 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   });
 }
 
-function RootApp() {
-  const [appMode, setAppMode] = useState<AppMode>(() =>
-    detectAppModeFromLocation()
-  );
-
-  useEffect(() => {
-    const syncMode = () => {
-      setAppMode(detectAppModeFromLocation());
-    };
-    window.addEventListener('hashchange', syncMode);
-    window.addEventListener('popstate', syncMode);
-    return () => {
-      window.removeEventListener('hashchange', syncMode);
-      window.removeEventListener('popstate', syncMode);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.title =
-      appMode === 'sketchbook'
-        ? 'ShiroBook — 無限ページ・スケッチブック'
-        : 'ShiroBoard — 無限ラクガキ帳';
-  }, [appMode]);
-
-  const handleSwitchAppMode = useCallback((nextMode: AppMode) => {
-    if (typeof window !== 'undefined') {
-      const targetHash = nextMode === 'sketchbook' ? '#/sketchbook' : '#/board';
-      if (window.location.hash !== targetHash) {
-        window.location.hash = targetHash;
-      }
-    }
-    setAppMode(nextMode);
-  }, []);
-
-  return (
-    <App
-      key={appMode}
-      appMode={appMode}
-      onSwitchAppMode={handleSwitchAppMode}
-    />
-  );
+if (typeof document !== 'undefined') {
+  document.title = 'ShiroBook — スケッチブック';
 }
 
-createRoot(document.getElementById('root')!).render(<RootApp />);
+createRoot(document.getElementById('root')!).render(<App />);

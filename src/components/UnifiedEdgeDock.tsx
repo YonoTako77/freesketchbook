@@ -15,13 +15,10 @@ import {
   Download,
   Droplets,
   Eraser,
-  ExternalLink,
   FileArchive,
   FlipHorizontal2,
-  FolderOpen,
   FolderSync,
   Hand,
-  Infinity as InfinityIcon,
   Keyboard,
   Lasso,
   Layers,
@@ -98,7 +95,6 @@ import {
   CustomGradientPreset,
   GradientSettings,
 } from '../types/gradient';
-import {AppMode} from '../types/sketchbook';
 
 export interface SketchbookDockPager {
   bookTitle: string;
@@ -118,19 +114,12 @@ export interface SketchbookDockPager {
 }
 
 interface UnifiedEdgeDockProps {
-  appMode?: AppMode;
   maxLayers?: number;
   memoryAdvisory?: string | null;
   storageLabel?: string;
   sketchbookPager?: SketchbookDockPager;
-  boardResolutionScale?: number;
-  boardDpi?: number;
-  onOpenBoardResolutionModal?: () => void;
   onMergeLayerDown?: (id: LayerId) => void;
-  onSwitchAppMode?: (mode: AppMode) => void;
   onPasteFromOsClipboard?: () => void;
-  externalShiroBookUrl?: string | null;
-  onOpenShiroBookMigrationGuide?: () => void;
   dockPosition: DockPosition;
   isCollapsed: boolean;
   isActivelyDrawing: boolean;
@@ -438,19 +427,12 @@ function isCreativeTool(tool: ToolType): tool is CreativeToolType {
 }
 
 export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
-  appMode = 'board',
   maxLayers,
   memoryAdvisory,
   storageLabel,
   sketchbookPager,
-  boardResolutionScale = 1,
-  boardDpi,
-  onOpenBoardResolutionModal,
   onMergeLayerDown,
-  onSwitchAppMode,
   onPasteFromOsClipboard,
-  externalShiroBookUrl,
-  onOpenShiroBookMigrationGuide,
   dockPosition,
   isCollapsed,
   isActivelyDrawing,
@@ -537,9 +519,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 }) => {
   const pointerTriggeredHistoryRef = useRef<'undo' | 'redo' | null>(null);
   const isVertical = dockPosition === 'left' || dockPosition === 'right';
-  const zoomPercent = Math.round(
-    camera.zoom * (appMode === 'board' ? boardResolutionScale : 1) * 100
-  );
+  const zoomPercent = Math.round(camera.zoom * 100);
   const rawDeg = Math.round(radToDeg(camera.rotation));
   const displayDeg = rawDeg === -0 ? 0 : rawDeg;
 
@@ -742,12 +722,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
           type="button"
           onClick={onToggleCollapse}
           title={
-            appMode === 'sketchbook' && sketchbookPager
+            sketchbookPager
               ? `ツールバーを展開 (Tab) · P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages}`
               : 'ツールバーを展開 (Tab)'
           }
           aria-label={
-            appMode === 'sketchbook' && sketchbookPager
+            sketchbookPager
               ? `ツールバーを展開（現在 ${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages} ページ）`
               : 'ツールバーを展開'
           }
@@ -763,7 +743,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               aria-hidden="true"
             />
           )}
-          {appMode === 'sketchbook' && sketchbookPager && (
+          {sketchbookPager && (
             <span className="font-mono text-[11px] font-semibold tabular-nums text-zinc-700 whitespace-nowrap">
               P.{sketchbookPager.currentPageNumber}/{sketchbookPager.totalPages}
             </span>
@@ -1552,7 +1532,6 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
                 {isGradientTool && (
                   <GradientToolPanel
-                    appMode={appMode}
                     settings={gradientSettings}
                     foregroundColor={brushSettings.color}
                     hasActiveSelection={hasActiveSelection}
@@ -2693,14 +2672,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-100 bg-white/96">
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-zinc-900 truncate">
-                    {appMode === 'sketchbook' && sketchbookPager
-                      ? sketchbookPager.bookTitle
-                      : board.title}
+                    {sketchbookPager ? sketchbookPager.bookTitle : board.title}
                   </div>
                   <div className="text-[11px] font-mono tabular-nums text-zinc-500 truncate">
-                    {appMode === 'sketchbook' && sketchbookPager
+                    {sketchbookPager
                       ? `P.${sketchbookPager.currentPageNumber}/${sketchbookPager.totalPages} · ${sketchbookPager.pageWidth}×${sketchbookPager.pageHeight} · ${sketchbookPager.dpi}dpi · ${zoomPercent}% · ${displayDeg}°`
-                      : `${boardResolutionScale}x${boardDpi ? ` · ${boardDpi}dpi` : ''} · ${zoomPercent}% · ${displayDeg}°`}
+                      : `${zoomPercent}% · ${displayDeg}°`}
                   </div>
                 </div>
                 <button
@@ -2715,7 +2692,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
               <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 space-y-3.5">
 
-              {appMode === 'sketchbook' && sketchbookPager?.needsOsReconnect && (
+              {sketchbookPager?.needsOsReconnect && (
                 <button
                   type="button"
                   onClick={() => {
@@ -2807,15 +2784,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   className="w-full min-h-[34px] flex items-center justify-center gap-1.5 rounded-xl bg-zinc-100 text-[11px] font-medium text-zinc-700 hover:bg-zinc-200/80 transition-colors"
                 >
                   <Compass className="w-3.5 h-3.5" />
-                  <span>
-                    {appMode === 'sketchbook'
-                      ? '用紙を画面にフィット'
-                      : '原点・拡大・角度をリセット'}
-                  </span>
+                  <span>用紙を画面にフィット</span>
                 </button>
               </div>
 
-              {/* Boards / Sketchbooks & Image Export */}
+              {/* Sketchbooks & Image Export */}
               <div className="space-y-1.5 pt-2.5 border-t border-zinc-100">
                 <button
                   type="button"
@@ -2827,11 +2800,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 >
                   <span className="flex items-center gap-2">
                     <Download className="w-4 h-4 shrink-0" />
-                    <span>
-                      {appMode === 'sketchbook'
-                        ? 'このページを画像保存'
-                        : '画像を保存（表示／選択範囲）'}
-                    </span>
+                    <span>このページを画像保存</span>
                   </span>
                   <span className="font-mono text-[10px] text-zinc-300">
                     {shortcutHints.exportImage}
@@ -2847,25 +2816,17 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
-                    {appMode === 'sketchbook' ? (
-                      <BookOpen className="w-4 h-4 text-zinc-600 shrink-0" />
-                    ) : (
-                      <FolderOpen className="w-4 h-4 text-zinc-600 shrink-0" />
-                    )}
-                    <span className="truncate">
-                      {appMode === 'sketchbook'
-                        ? '冊子一覧・OS保存先設定'
-                        : 'ボード一覧・切替'}
-                    </span>
+                    <BookOpen className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span className="truncate">冊子一覧・OS保存先設定</span>
                   </span>
-                  {appMode === 'sketchbook' && storageLabel && (
+                  {storageLabel && (
                     <span className="text-[10px] font-mono text-zinc-400 truncate max-w-[90px]">
                       {storageLabel.replace('OSフォルダ直結: ', '')}
                     </span>
                   )}
                 </button>
 
-                {appMode === 'sketchbook' && sketchbookPager && (
+                {sketchbookPager && (
                   <button
                     type="button"
                     onClick={() => {
@@ -2884,25 +2845,6 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </button>
                 )}
 
-                {appMode === 'board' && onOpenBoardResolutionModal && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSetActivePopover(null);
-                      onOpenBoardResolutionModal();
-                    }}
-                    className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <Scaling className="w-4 h-4 text-zinc-600 shrink-0" />
-                      <span className="truncate">描画解像度・DPI を変更</span>
-                    </span>
-                    <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
-                      {boardResolutionScale}x{boardDpi ? ` · ${boardDpi}dpi` : ''}
-                    </span>
-                  </button>
-                )}
-
                 {onPasteFromOsClipboard && (
                   <button
                     type="button"
@@ -2917,78 +2859,17 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </button>
                 )}
 
-                {appMode === 'board' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSetActivePopover(null);
-                      onOpenDataTransfer();
-                    }}
-                    className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
-                  >
-                    <FileArchive className="w-4 h-4 text-zinc-600 shrink-0" />
-                    <span>データ移行・バックアップ</span>
-                  </button>
-                )}
-
-                {appMode === 'sketchbook' && onOpenShiroBookMigrationGuide && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSetActivePopover(null);
-                      onOpenShiroBookMigrationGuide();
-                    }}
-                    className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
-                  >
-                    <Download className="w-4 h-4 text-zinc-600 shrink-0" />
-                    <span>独立版への移行ガイド</span>
-                  </button>
-                )}
-
-                {externalShiroBookUrl && (
-                  <a
-                    href={externalShiroBookUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => onSetActivePopover(null)}
-                    className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-zinc-900 text-white hover:bg-zinc-800 text-xs font-medium transition-colors"
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <BookOpen className="w-4 h-4 shrink-0" />
-                      <span className="truncate">独立版 ShiroBook を開く</span>
-                    </span>
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
-                  </a>
-                )}
-
-                {onSwitchAppMode && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSetActivePopover(null);
-                      onSwitchAppMode(
-                        appMode === 'sketchbook' ? 'board' : 'sketchbook'
-                      );
-                    }}
-                    className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
-                  >
-                    {appMode === 'sketchbook' ? (
-                      <>
-                        <InfinityIcon className="w-4 h-4 text-zinc-600 shrink-0" />
-                        <span>無限ボード版（ShiroBoard）へ切替</span>
-                      </>
-                    ) : (
-                      <>
-                        <BookOpen className="w-4 h-4 text-zinc-600 shrink-0" />
-                        <span>
-                          {externalShiroBookUrl
-                            ? '旧 ShiroBook（データ移行用）を開く'
-                            : 'スケッチブック版（ShiroBook）を開く'}
-                        </span>
-                      </>
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSetActivePopover(null);
+                    onOpenDataTransfer();
+                  }}
+                  className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                >
+                  <FileArchive className="w-4 h-4 text-zinc-600 shrink-0" />
+                  <span>設定・ブラシ移行</span>
+                </button>
               </div>
 
               {/* Touch Device Stylus-Only Mode Switch (synced with dock button) */}
@@ -3769,7 +3650,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             <Redo2 className="w-4 h-4" />
           </button>
 
-          {appMode === 'sketchbook' && sketchbookPager && (() => {
+          {sketchbookPager && (() => {
             const isFirstPage = sketchbookPager.currentPageNumber <= 1;
             const isLastPage =
               sketchbookPager.currentPageNumber >= sketchbookPager.totalPages;
@@ -3922,9 +3803,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             type="button"
             onClick={() => togglePopover('more')}
             title={
-              appMode === 'sketchbook' && sketchbookPager?.needsOsReconnect
+              sketchbookPager?.needsOsReconnect
                 ? 'メニュー（OSフォルダ再接続が必要です）'
-                : 'メニュー（表示・回転・ボード一覧・保存・配置切替・設定）'
+                : 'メニュー（表示・回転・冊子一覧・保存・配置切替・設定）'
             }
             aria-label="メニューを開く"
             aria-expanded={activePopover === 'more'}
@@ -3941,7 +3822,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             }`}
           >
             <MoreHorizontal className="w-[18px] h-[18px]" />
-            {appMode === 'sketchbook' && sketchbookPager?.needsOsReconnect && (
+            {sketchbookPager?.needsOsReconnect && (
               <span
                 aria-hidden="true"
                 className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-blue-600 ring-2 ring-white"

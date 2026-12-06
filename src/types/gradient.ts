@@ -50,8 +50,8 @@ export interface CustomGradientPreset {
   updatedAt: number;
 }
 
-const CUSTOM_GRADIENTS_STORAGE_KEY = 'shiroboard-custom-gradients-v1';
-const GRADIENT_SETTINGS_STORAGE_KEY = 'shiroboard-gradient-settings-v1';
+const CUSTOM_GRADIENTS_STORAGE_KEY = 'shirobook-custom-gradients-v1';
+const GRADIENT_SETTINGS_STORAGE_KEY = 'shirobook-gradient-settings-v1';
 
 export function generateGradientStopId(): string {
   return `gst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;

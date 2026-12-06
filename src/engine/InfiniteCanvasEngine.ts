@@ -11,6 +11,7 @@ import {
   LayerId,
   TileRecord,
   ToolType,
+  makeTileDbKey,
   normalizeHistoryLimit,
 } from '../types/board';
 import {PageBounds} from '../types/sketchbook';
@@ -23,11 +24,6 @@ import {
   sortGradientStops,
 } from '../types/gradient';
 import {injectPngDpi} from './pngDpi';
-import {
-  loadBoardTiles,
-  makeTileDbKey,
-  saveTilesBatch,
-} from '../storage/boardDb';
 
 export interface CanvasTileStorageBridge {
   loadTiles: (scopeId: string) => Promise<TileRecord[]>;
@@ -504,7 +500,7 @@ export class InfiniteCanvasEngine {
 
     const records = this.tileStorageBridge
       ? await this.tileStorageBridge.loadTiles(boardId)
-      : await loadBoardTiles(boardId);
+      : [];
     await Promise.all(
       records.map(async (rec) => {
         try {
@@ -5744,8 +5740,6 @@ export class InfiniteCanvasEngine {
 
     if (this.tileStorageBridge) {
       await this.tileStorageBridge.saveTilesBatch(toSave, toDelete);
-    } else {
-      await saveTilesBatch(toSave, toDelete);
     }
     if (this.boardId === targetBoardId) {
       this.onDirtyChange?.();

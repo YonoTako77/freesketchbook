@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {
   AlertTriangle,
+  Brush,
   Check,
   Download,
   FileArchive,
@@ -11,24 +12,27 @@ import {
 import {
   BackupImportMode,
   BackupPreview,
+  SettingsMigrationSelection,
   formatByteSize,
   inspectBackupArchive,
 } from '../storage/backupArchive';
+import {DockPosition} from '../types/board';
 
 interface DataTransferModalProps {
   isOpen: boolean;
   initialFile: File | null;
-  existingBoardCount: number;
-  existingCustomBrushCount?: number;
-  existingCustomBrushFolderCount?: number;
+  existingCustomBrushCount: number;
+  existingCustomBrushFolderCount: number;
   isExporting: boolean;
+  isExportingBrushes: boolean;
   onClose: () => void;
-  onExportAll: () => Promise<void>;
+  onExportSettingsBackup: () => Promise<void>;
+  onExportCustomBrushes: () => Promise<void>;
+  onImportShirobrushFile: (file: File) => Promise<void>;
   onConfirmImport: (
     file: File,
     preview: BackupPreview,
-    mode: BackupImportMode,
-    applySettings: boolean
+    selection: SettingsMigrationSelection
   ) => Promise<void>;
 }
 
@@ -42,39 +46,95 @@ function formatDateTime(ts: number): string {
   return `${y}/${m}/${day} ${hh}:${mm}`;
 }
 
+function formatDockPos(pos: DockPosition): string {
+  if (pos === 'top') return '上';
+  if (pos === 'bottom') return '下';
+  if (pos === 'left') return '左';
+  return '右';
+}
+
+function buildInitialSelection(
+  preview: BackupPreview
+): SettingsMigrationSelection {
+  const s = preview.settings;
+  return {
+    importBrushes:
+      preview.customBrushCount > 0 || preview.customBrushFolderCount > 0,
+    brushMode: 'merge',
+    shortcuts: Boolean(s),
+    globalPressure: Boolean(s?.globalPressure),
+    customGradients: Boolean(s?.customGradients && s.customGradients.length > 0),
+    toolBrushProfiles: Boolean(s?.toolBrushProfiles),
+    dockPosition: Boolean(s),
+    stylusOnlyMode: Boolean(s),
+    historyLimit: Boolean(s?.historyLimit !== undefined),
+  };
+}
+
 export const DataTransferModal: React.FC<DataTransferModalProps> = ({
   isOpen,
   initialFile,
-  existingBoardCount,
-  existingCustomBrushCount = 0,
-  existingCustomBrushFolderCount = 0,
+  existingCustomBrushCount,
+  existingCustomBrushFolderCount,
   isExporting,
+  isExportingBrushes,
   onClose,
-  onExportAll,
+  onExportSettingsBackup,
+  onExportCustomBrushes,
+  onImportShirobrushFile,
   onConfirmImport,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<BackupPreview | null>(null);
+  const [selection, setSelection] = useState<SettingsMigrationSelection>({
+    importBrushes: false,
+    brushMode: 'merge',
+    shortcuts: false,
+    globalPressure: false,
+    customGradients: false,
+    toolBrushProfiles: false,
+    dockPosition: false,
+    stylusOnlyMode: false,
+    historyLimit: false,
+  });
   const [isInspecting, setIsInspecting] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [importMode, setImportMode] = useState<BackupImportMode>('merge');
-  const [applySettings, setApplySettings] = useState(true);
   const [isDragOver, setIsDragOver] = useState(false);
 
-  const isBusy = isInspecting || isImporting || isExporting;
+  const isBusy =
+    isInspecting || isImporting || isExporting || isExportingBrushes;
 
   const inspectFile = async (file: File) => {
     setErrorMessage(null);
+    const lower = file.name.toLowerCase();
+
+    // Direct .shirobrush import support
+    if (lower.endsWith('.shirobrush')) {
+      setIsImporting(true);
+      try {
+        await onImportShirobrushFile(file);
+        onClose();
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : '.shirobrush ファイルの読み込みに失敗しました'
+        );
+      } finally {
+        setIsImporting(false);
+      }
+      return;
+    }
+
     setIsInspecting(true);
     setPreview(null);
     setSelectedFile(file);
     try {
       const inspected = await inspectBackupArchive(file);
       setPreview(inspected);
-      setImportMode('merge');
-      setApplySettings(inspected.hasSettings);
+      setSelection(buildInitialSelection(inspected));
     } catch (err) {
       setSelectedFile(null);
       setPreview(null);
@@ -93,8 +153,6 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
       setSelectedFile(null);
       setPreview(null);
       setErrorMessage(null);
-      setImportMode('merge');
-      setApplySettings(true);
       setIsDragOver(false);
       setIsInspecting(false);
       setIsImporting(false);
@@ -103,6 +161,7 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
     if (initialFile) {
       void inspectFile(initialFile);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialFile]);
 
   useEffect(() => {
@@ -137,30 +196,47 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
     }
   };
 
+  const hasBrushesInArchive =
+    preview !== null &&
+    (preview.customBrushCount > 0 || preview.customBrushFolderCount > 0);
+
+  const hasAnySelectedItem =
+    (hasBrushesInArchive && selection.importBrushes) ||
+    (Boolean(preview?.settings) &&
+      (selection.shortcuts ||
+        selection.globalPressure ||
+        selection.customGradients ||
+        selection.toolBrushProfiles ||
+        selection.dockPosition ||
+        selection.stylusOnlyMode ||
+        selection.historyLimit));
+
   const handleExecuteImport = async () => {
-    if (!selectedFile || !preview || isBusy) return;
+    if (!selectedFile || !preview || isBusy || !hasAnySelectedItem) return;
     setErrorMessage(null);
     setIsImporting(true);
     try {
-      const effectiveMode: BackupImportMode =
-        preview.scope === 'full' ? importMode : 'merge';
-      const effectiveApplySettings = preview.hasSettings && applySettings;
-      await onConfirmImport(
-        selectedFile,
-        preview,
-        effectiveMode,
-        effectiveApplySettings
-      );
+      await onConfirmImport(selectedFile, preview, selection);
       onClose();
     } catch (err) {
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : 'データの復元中にエラーが発生しました。既存データは保護されています。'
+          : '設定・ブラシの復元中にエラーが発生しました。既存データは保護されています。'
       );
     } finally {
       setIsImporting(false);
     }
+  };
+
+  const toggleSettingField = (
+    key: keyof Omit<SettingsMigrationSelection, 'brushMode'>
+  ) => {
+    setSelection((prev) => ({...prev, [key]: !prev[key]}));
+  };
+
+  const setBrushMode = (mode: BackupImportMode) => {
+    setSelection((prev) => ({...prev, brushMode: mode}));
   };
 
   return (
@@ -179,9 +255,9 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="data-transfer-modal-title"
-        className="relative z-10 w-full max-w-lg max-h-[min(88dvh,700px)] flex flex-col rounded-2xl bg-white border border-zinc-200 shadow-2xl overflow-hidden text-zinc-900"
+        className="relative z-10 w-full max-w-lg max-h-[min(88dvh,720px)] flex flex-col rounded-2xl bg-white border border-zinc-200 shadow-2xl overflow-hidden text-zinc-900"
       >
-        {/* Hidden file input (unrestricted accept ensures iOS/iPadOS Files never grays out .shiroboard) */}
+        {/* Hidden file input (unrestricted accept ensures iOS/iPadOS Files never grays out .shiroboard / .shirobrush) */}
         <input
           ref={fileInputRef}
           type="file"
@@ -197,17 +273,17 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
               id="data-transfer-modal-title"
               className="text-base font-semibold tracking-tight text-zinc-900"
             >
-              データ移行・バックアップ
+              設定・ブラシ移行
             </h2>
             <p className="text-xs text-zinc-500 mt-0.5">
-              オフラインファイル（.shiroboard）で別端末へ安全に移行します
+              旧ShiroBoardバックアップ（.shiroboard）や .shirobrush から設定・ブラシを取り込みます
             </p>
           </div>
           <button
             type="button"
             disabled={isBusy}
             onClick={onClose}
-            aria-label="データ移行モーダルを閉じる"
+            aria-label="設定・ブラシ移行モーダルを閉じる"
             className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40 transition-colors"
           >
             <X className="w-5 h-5" />
@@ -233,19 +309,19 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
                 バックアップファイルを検証中...
               </p>
               <p className="text-xs text-zinc-500">
-                署名とデータ整合性を確認しています
+                カスタムブラシと設定項目を確認しています
               </p>
             </div>
           ) : !preview ? (
             <>
               {/* File Selection & Dropzone */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold text-zinc-800">
                     ファイルから読み込む
                   </h3>
                   <span className="text-[11px] text-zinc-500">
-                    全バックアップ・個別ボード両対応
+                    .shiroboard / .shirobrush 対応
                   </span>
                 </div>
 
@@ -264,10 +340,10 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
                 >
                   <FileArchive className="w-7 h-7 mx-auto text-zinc-500 mb-2.5" />
                   <p className="text-sm font-medium text-zinc-800">
-                    .shiroboard ファイルをここにドロップ
+                    .shiroboard / .shirobrush をここにドロップ
                   </p>
-                  <p className="text-xs text-zinc-500 mt-1">
-                    読み込み前にファイル内容を確認してから反映できます
+                  <p className="text-xs text-zinc-500 mt-1 leading-relaxed">
+                    旧ShiroBoard のバックアップを読み込むと、無限ボード本体は無視してカスタムブラシと設定だけを選択的に復元できます
                   </p>
                   <button
                     type="button"
@@ -275,90 +351,113 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
                     onClick={() => fileInputRef.current?.click()}
                     className="mt-4 min-h-[44px] px-5 inline-flex items-center justify-center gap-2 rounded-xl bg-zinc-900 text-white text-xs font-semibold hover:bg-zinc-800 active:scale-[0.99] transition disabled:opacity-50"
                   >
-                    <Upload className="w-4 h-4" />
-                    <span>ファイルを選択</span>
+                    {isImporting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>読み込み中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-4 h-4" />
+                        <span>ファイルを選択</span>
+                      </>
+                    )}
                   </button>
                 </div>
               </div>
 
-              {/* Full Backup Export Section */}
+              {/* Export Section */}
               <div className="pt-4 border-t border-zinc-100 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold text-zinc-800">
-                    この端末のデータを書き出す
+                    この端末の設定・ブラシを書き出す
                   </h3>
                   <span className="text-[11px] text-zinc-500 font-mono tabular-nums">
-                    全 {existingBoardCount} ボード
-                    {existingCustomBrushCount > 0
-                      ? ` · ブラシ ${existingCustomBrushCount} 本`
-                      : ''}
+                    ブラシ {existingCustomBrushCount} 本
                     {existingCustomBrushFolderCount > 0
                       ? ` · フォルダ ${existingCustomBrushFolderCount} 件`
                       : ''}
-                    {' · '}設定込み
                   </span>
                 </div>
                 <p className="text-xs text-zinc-500 leading-relaxed">
-                  すべての無限ボード（レイヤー描画データ・背景・表示位置）、追加したカスタムブラシ（先端・紙目画像含む）、ショートカット・ドック配置を 1 つのファイルにまとめます。個別ボードのみの書き出しはボード一覧から行えます。
+                  別端末の ShiroBook へカスタムブラシ・ショートカット・筆圧カーブ・カスタムグラデーション等を移行できます。冊子本体の書き出しは「冊子一覧」から行えます。
                 </p>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => {
-                    void onExportAll();
-                  }}
-                  className="w-full min-h-[46px] px-4 flex items-center justify-center gap-2 rounded-xl border border-zinc-300 bg-white text-zinc-900 text-xs font-semibold hover:bg-zinc-50 active:scale-[0.99] transition disabled:opacity-50"
-                >
-                  {isExporting ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>全データを書き出し中...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-4 h-4" />
-                      <span>全ボード＋設定を一括書き出し</span>
-                    </>
-                  )}
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      void onExportSettingsBackup();
+                    }}
+                    className="min-h-[44px] px-3.5 flex items-center justify-center gap-2 rounded-xl border border-zinc-300 bg-white text-zinc-900 text-xs font-semibold hover:bg-zinc-50 active:scale-[0.99] transition disabled:opacity-50"
+                  >
+                    {isExporting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        <span>書き出し中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-4 h-4 shrink-0" />
+                        <span>設定＋ブラシ一括保存</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy || existingCustomBrushCount === 0}
+                    onClick={() => {
+                      void onExportCustomBrushes();
+                    }}
+                    className="min-h-[44px] px-3.5 flex items-center justify-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 text-zinc-800 text-xs font-medium hover:bg-zinc-100 active:scale-[0.99] transition disabled:opacity-40"
+                  >
+                    {isExportingBrushes ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        <span>書き出し中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Brush className="w-4 h-4 shrink-0" />
+                        <span>ブラシのみ (.shirobrush)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </>
           ) : (
             <>
               {/* Verified Archive Summary */}
-              <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 p-4 space-y-2.5">
+              <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 p-4 space-y-2">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-zinc-900 truncate">
                       {selectedFile?.name}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-zinc-500">
-                      <span className="font-medium text-zinc-700">
-                        {preview.scope === 'full'
-                          ? '全データバックアップ'
-                          : '個別ボード'}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">
-                        {preview.boards.length} 件
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">
-                        {preview.totalTileCount} タイル
-                      </span>
                       {preview.customBrushCount > 0 && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            ブラシ {preview.customBrushCount} 本
-                          </span>
-                        </>
+                        <span className="font-mono tabular-nums font-medium text-zinc-700">
+                          ブラシ {preview.customBrushCount} 本
+                        </span>
                       )}
                       {preview.customBrushFolderCount > 0 && (
                         <>
-                          <span aria-hidden="true">·</span>
+                          {preview.customBrushCount > 0 && (
+                            <span aria-hidden="true">·</span>
+                          )}
                           <span className="font-mono tabular-nums">
                             フォルダ {preview.customBrushFolderCount} 件
+                          </span>
+                        </>
+                      )}
+                      {preview.hasSettings && (
+                        <>
+                          {hasBrushesInArchive && (
+                            <span aria-hidden="true">·</span>
+                          )}
+                          <span className="font-medium text-zinc-700">
+                            アプリ設定あり
                           </span>
                         </>
                       )}
@@ -382,135 +481,250 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
                   </button>
                 </div>
 
-                {/* Contained Boards Preview */}
-                <div className="pt-2 border-t border-zinc-200/70">
-                  <div className="text-[11px] font-medium text-zinc-500 mb-1.5">
-                    含まれるボード
-                  </div>
-                  <ul className="max-h-32 overflow-y-auto divide-y divide-zinc-200/60">
-                    {preview.boards.map((board, idx) => (
-                      <li
-                        key={`${board.id}-${idx}`}
-                        className="py-1.5 flex items-center justify-between gap-2 text-xs"
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="w-3.5 h-3.5 rounded-sm border border-zinc-300 shrink-0"
-                            style={{backgroundColor: board.backgroundColor}}
-                            aria-hidden="true"
-                          />
-                          <span className="text-zinc-800 font-medium truncate">
-                            {board.title}
-                          </span>
-                        </span>
-                        <span className="text-[11px] text-zinc-400 font-mono tabular-nums shrink-0">
-                          {formatDateTime(board.updatedAt)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              {/* Import Mode Selection */}
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-zinc-800">
-                  取り込み方法
-                </div>
-
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => setImportMode('merge')}
-                    className={`w-full min-h-[56px] text-left rounded-xl border px-3.5 py-3 transition-colors flex items-start gap-3 ${
-                      importMode === 'merge'
-                        ? 'border-zinc-900 bg-zinc-50/90 ring-1 ring-zinc-900'
-                        : 'border-zinc-200 hover:border-zinc-300 bg-white'
-                    }`}
-                  >
-                    <span
-                      className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
-                        importMode === 'merge'
-                          ? 'border-zinc-900 bg-zinc-900 text-white'
-                          : 'border-zinc-300 bg-white'
-                      }`}
-                    >
-                      {importMode === 'merge' && <Check className="w-3 h-3" />}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-zinc-900">
-                        既存を残して追加取り込み（推奨）
-                      </div>
-                      <p className="text-[11px] text-zinc-500 mt-0.5 leading-relaxed">
-                        現在の端末にある {existingBoardCount} 件のボードを消さず、バックアップ内のボードを新規追加します。
-                      </p>
-                    </div>
-                  </button>
-
-                  {preview.scope === 'full' && (
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => setImportMode('replace')}
-                      className={`w-full min-h-[56px] text-left rounded-xl border px-3.5 py-3 transition-colors flex items-start gap-3 ${
-                        importMode === 'replace'
-                          ? 'border-red-600 bg-red-50/40 ring-1 ring-red-600'
-                          : 'border-zinc-200 hover:border-zinc-300 bg-white'
-                      }`}
-                    >
-                      <span
-                        className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
-                          importMode === 'replace'
-                            ? 'border-red-600 bg-red-600 text-white'
-                            : 'border-zinc-300 bg-white'
-                        }`}
-                      >
-                        {importMode === 'replace' && (
-                          <Check className="w-3 h-3" />
-                        )}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-zinc-900">
-                          既存データをすべて置き換え
-                        </div>
-                        <p className="text-[11px] text-zinc-500 mt-0.5 leading-relaxed">
-                          現在の端末の全ボードを削除し、このバックアップの内容で完全に復元します。
-                        </p>
-                      </div>
-                    </button>
-                  )}
-                </div>
-
-                {preview.scope === 'full' && importMode === 'replace' && (
-                  <div className="flex items-start gap-2 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-[11px] text-red-700 leading-relaxed">
-                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                    <span>
-                      現在の端末に保存されている {existingBoardCount} 件のボードと描画データはすべて削除され、元に戻せません。
-                    </span>
-                  </div>
+                {preview.ignoredBoardCount > 0 && (
+                  <p className="text-[11px] text-zinc-500 pt-2 border-t border-zinc-200/70 leading-relaxed">
+                    ファイル内の無限ボード {preview.ignoredBoardCount} 件は無視され、チェックしたカスタムブラシ・設定のみを取り込みます。
+                  </p>
                 )}
               </div>
 
-              {/* Optional App Settings Restore Toggle */}
-              {preview.hasSettings && (
-                <label className="min-h-[44px] flex items-start gap-2.5 rounded-xl border border-zinc-200 px-3.5 py-2.5 cursor-pointer hover:bg-zinc-50 transition-colors">
-                  <input
-                    type="checkbox"
-                    disabled={isBusy}
-                    checked={applySettings}
-                    onChange={(e) => setApplySettings(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-zinc-900">
-                      ショートカット・ドック配置・ペン専用設定も反映する
-                    </div>
-                    <p className="text-[11px] text-zinc-500 mt-0.5">
-                      オフにするとボードの描画データのみを取り込み、この端末の設定を保持します
-                    </p>
+              {/* Custom Brushes & Folders Selection */}
+              {hasBrushesInArchive && (
+                <div className="space-y-2.5">
+                  <div className="text-xs font-semibold text-zinc-800">
+                    カスタムブラシ・フォルダ
                   </div>
-                </label>
+
+                  <label className="min-h-[44px] flex items-start gap-2.5 rounded-xl border border-zinc-200 px-3.5 py-2.5 cursor-pointer hover:bg-zinc-50 transition-colors">
+                    <input
+                      type="checkbox"
+                      disabled={isBusy}
+                      checked={selection.importBrushes}
+                      onChange={() => toggleSettingField('importBrushes')}
+                      className="mt-0.5 w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-zinc-900">
+                        カスタムブラシ {preview.customBrushCount} 本
+                        {preview.customBrushFolderCount > 0
+                          ? `・フォルダ ${preview.customBrushFolderCount} 件`
+                          : ''}
+                        を取り込む
+                      </div>
+                      <p className="text-[11px] text-zinc-500 mt-0.5">
+                        先端画像・紙目テクスチャ・フォルダ構成を含めて復元します
+                      </p>
+                    </div>
+                  </label>
+
+                  {selection.importBrushes && (
+                    <div className="grid grid-cols-2 gap-2 pl-1">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setBrushMode('merge')}
+                        className={`min-h-[48px] text-left rounded-xl border px-3 py-2 transition-colors flex items-start gap-2 ${
+                          selection.brushMode === 'merge'
+                            ? 'border-zinc-900 bg-zinc-50 ring-1 ring-zinc-900'
+                            : 'border-zinc-200 hover:border-zinc-300 bg-white'
+                        }`}
+                      >
+                        <span
+                          className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                            selection.brushMode === 'merge'
+                              ? 'border-zinc-900 bg-zinc-900 text-white'
+                              : 'border-zinc-300 bg-white'
+                          }`}
+                        >
+                          {selection.brushMode === 'merge' && (
+                            <Check className="w-3 h-3" />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-zinc-900">
+                            追加取り込み
+                          </div>
+                          <div className="text-[10px] text-zinc-500 mt-0.5">
+                            既存の {existingCustomBrushCount} 本を保持
+                          </div>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setBrushMode('replace')}
+                        className={`min-h-[48px] text-left rounded-xl border px-3 py-2 transition-colors flex items-start gap-2 ${
+                          selection.brushMode === 'replace'
+                            ? 'border-red-600 bg-red-50/40 ring-1 ring-red-600'
+                            : 'border-zinc-200 hover:border-zinc-300 bg-white'
+                        }`}
+                      >
+                        <span
+                          className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                            selection.brushMode === 'replace'
+                              ? 'border-red-600 bg-red-600 text-white'
+                              : 'border-zinc-300 bg-white'
+                          }`}
+                        >
+                          {selection.brushMode === 'replace' && (
+                            <Check className="w-3 h-3" />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-zinc-900">
+                            すべて置き換え
+                          </div>
+                          <div className="text-[10px] text-zinc-500 mt-0.5">
+                            既存ブラシを上書き
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Selective App Settings Restoration */}
+              {preview.settings && (
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-zinc-800">
+                    取り込む設定項目
+                  </div>
+                  <div className="rounded-xl border border-zinc-200 divide-y divide-zinc-100 overflow-hidden">
+                    <label className="min-h-[42px] flex items-center justify-between gap-3 px-3.5 py-2 cursor-pointer hover:bg-zinc-50 transition-colors">
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          disabled={isBusy}
+                          checked={selection.shortcuts}
+                          onChange={() => toggleSettingField('shortcuts')}
+                          className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 shrink-0"
+                        />
+                        <span className="text-xs font-medium text-zinc-800">
+                          ショートカット設定
+                        </span>
+                      </span>
+                    </label>
+
+                    {preview.settings.globalPressure && (
+                      <label className="min-h-[42px] flex items-center justify-between gap-3 px-3.5 py-2 cursor-pointer hover:bg-zinc-50 transition-colors">
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            disabled={isBusy}
+                            checked={selection.globalPressure}
+                            onChange={() =>
+                              toggleSettingField('globalPressure')
+                            }
+                            className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 shrink-0"
+                          />
+                          <span className="text-xs font-medium text-zinc-800">
+                            筆圧カーブ・描画応答設定
+                          </span>
+                        </span>
+                      </label>
+                    )}
+
+                    {preview.settings.customGradients &&
+                      preview.settings.customGradients.length > 0 && (
+                        <label className="min-h-[42px] flex items-center justify-between gap-3 px-3.5 py-2 cursor-pointer hover:bg-zinc-50 transition-colors">
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              disabled={isBusy}
+                              checked={selection.customGradients}
+                              onChange={() =>
+                                toggleSettingField('customGradients')
+                              }
+                              className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 shrink-0"
+                            />
+                            <span className="text-xs font-medium text-zinc-800">
+                              カスタムグラデーション
+                            </span>
+                          </span>
+                          <span className="text-[11px] font-mono tabular-nums text-zinc-400 shrink-0">
+                            {preview.settings.customGradients.length} 件
+                          </span>
+                        </label>
+                      )}
+
+                    {preview.settings.toolBrushProfiles && (
+                      <label className="min-h-[42px] flex items-center justify-between gap-3 px-3.5 py-2 cursor-pointer hover:bg-zinc-50 transition-colors">
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            disabled={isBusy}
+                            checked={selection.toolBrushProfiles}
+                            onChange={() =>
+                              toggleSettingField('toolBrushProfiles')
+                            }
+                            className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 shrink-0"
+                          />
+                          <span className="text-xs font-medium text-zinc-800">
+                            ツールプロファイル（サイズ・補正など）
+                          </span>
+                        </span>
+                      </label>
+                    )}
+
+                    <label className="min-h-[42px] flex items-center justify-between gap-3 px-3.5 py-2 cursor-pointer hover:bg-zinc-50 transition-colors">
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          disabled={isBusy}
+                          checked={selection.dockPosition}
+                          onChange={() => toggleSettingField('dockPosition')}
+                          className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 shrink-0"
+                        />
+                        <span className="text-xs font-medium text-zinc-800">
+                          ドック配置
+                        </span>
+                      </span>
+                      <span className="text-[11px] text-zinc-400 shrink-0">
+                        {formatDockPos(preview.settings.dockPosition)}
+                      </span>
+                    </label>
+
+                    <label className="min-h-[42px] flex items-center justify-between gap-3 px-3.5 py-2 cursor-pointer hover:bg-zinc-50 transition-colors">
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          disabled={isBusy}
+                          checked={selection.stylusOnlyMode}
+                          onChange={() => toggleSettingField('stylusOnlyMode')}
+                          className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 shrink-0"
+                        />
+                        <span className="text-xs font-medium text-zinc-800">
+                          ペン専用モード
+                        </span>
+                      </span>
+                      <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                        {preview.settings.stylusOnlyMode ? 'ON' : 'OFF'}
+                      </span>
+                    </label>
+
+                    {preview.settings.historyLimit !== undefined && (
+                      <label className="min-h-[42px] flex items-center justify-between gap-3 px-3.5 py-2 cursor-pointer hover:bg-zinc-50 transition-colors">
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            disabled={isBusy}
+                            checked={selection.historyLimit}
+                            onChange={() => toggleSettingField('historyLimit')}
+                            className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 shrink-0"
+                          />
+                          <span className="text-xs font-medium text-zinc-800">
+                            Undo 履歴上限
+                          </span>
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-zinc-400 shrink-0">
+                          {preview.settings.historyLimit} 回
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                </div>
               )}
             </>
           )}
@@ -529,12 +743,14 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={isBusy}
+              disabled={isBusy || !hasAnySelectedItem}
               onClick={() => {
                 void handleExecuteImport();
               }}
-              className={`min-h-[44px] px-5 flex items-center justify-center gap-2 rounded-xl text-xs font-semibold text-white transition active:scale-[0.99] disabled:opacity-50 ${
-                preview.scope === 'full' && importMode === 'replace'
+              className={`min-h-[44px] px-5 flex items-center justify-center gap-2 rounded-xl text-xs font-semibold text-white transition active:scale-[0.99] disabled:opacity-45 ${
+                hasBrushesInArchive &&
+                selection.importBrushes &&
+                selection.brushMode === 'replace'
                   ? 'bg-red-600 hover:bg-red-700'
                   : 'bg-zinc-900 hover:bg-zinc-800'
               }`}
@@ -542,12 +758,10 @@ export const DataTransferModal: React.FC<DataTransferModalProps> = ({
               {isImporting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>データを復元中...</span>
+                  <span>取り込み中...</span>
                 </>
-              ) : preview.scope === 'full' && importMode === 'replace' ? (
-                <span>既存データを置き換えて復元</span>
               ) : (
-                <span>{preview.boards.length} 件のボードを追加取り込み</span>
+                <span>選択した項目を取り込む</span>
               )}
             </button>
           </div>

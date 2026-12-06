@@ -48,7 +48,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   camera,
   layers,
   engine,
-  isBoundedPage = false,
+  isBoundedPage = true,
   pageDpi,
   defaultExportScale = 2,
   onChangeScope,
@@ -167,7 +167,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     if (!preview) return;
     const ext = format === 'jpeg' ? 'jpg' : 'png';
     const safeName =
-      boardTitle.replace(/[\\/:*?"<>|]/g, '_').trim() || 'shiroboard';
+      boardTitle.replace(/[\\/:*?"<>|]/g, '_').trim() || 'shirobook';
     const suffix =
       scope === 'selection'
         ? '_selection'
@@ -275,7 +275,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             )}
           </div>
 
-          {/* Output Scale & DPI Controls (ShiroBoard / Selection Crop) */}
+          {/* Output Scale & DPI Controls (Selection Crop) */}
           {showCustomResolutionControls && (
             <div className="space-y-2.5 pt-1 border-t border-zinc-100">
               <div className="flex items-center justify-between gap-2">

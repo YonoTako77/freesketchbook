@@ -34,11 +34,9 @@ import {
   sampleGradientAtOffset,
   sortGradientStops,
 } from '../types/gradient';
-import {AppMode} from '../types/sketchbook';
 import {clamp} from '../engine/cameraMath';
 
 interface GradientToolPanelProps {
-  appMode: AppMode;
   settings: GradientSettings;
   foregroundColor: string;
   hasActiveSelection: boolean;
@@ -66,7 +64,6 @@ const SHAPE_OPTIONS: ReadonlyArray<{
 ];
 
 export const GradientToolPanel: React.FC<GradientToolPanelProps> = ({
-  appMode,
   settings,
   foregroundColor,
   hasActiveSelection,
@@ -260,7 +257,7 @@ export const GradientToolPanel: React.FC<GradientToolPanelProps> = ({
     setPresetNameInput('');
   };
 
-  const areaScopeLabel = appMode === 'sketchbook' ? '用紙全体' : '画面全体';
+  const areaScopeLabel = '用紙全体';
 
   return (
     <div className="space-y-3">
