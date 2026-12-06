@@ -195,11 +195,25 @@ interface ActiveStrokeState {
   activeHistory: HistoryEntry;
 }
 
+interface StrokeActiveLayerCache {
+  canvas: HTMLCanvasElement;
+  minTx: number;
+  maxTx: number;
+  minTy: number;
+  maxTy: number;
+  div: number;
+  tileStep: number;
+  width: number;
+  height: number;
+}
+
 interface StrokeCompositeCache {
   key: string;
+  activeLayerId: LayerId;
   belowCanvas: HTMLCanvasElement;
   aboveCanvas: HTMLCanvasElement;
   hasAboveLayers: boolean;
+  activeLayer: StrokeActiveLayerCache | null;
 }
 
 export interface ClipboardSelectionData {
@@ -365,6 +379,10 @@ export class InfiniteCanvasEngine {
   private blurPatchCanvas: HTMLCanvasElement | null = null;
   private stitchCanvas: HTMLCanvasElement | null = null;
   private strokeCompositeCache: StrokeCompositeCache | null = null;
+  /** Local tile keys (`tx,ty`) modified on the active layer since last incremental activeLayerCache sync */
+  private activeStrokeDirtyTileKeys = new Set<string>();
+  /** Set while endStroke flushes final Bezier tails so drawAcrossTiles keeps the active cache incremental */
+  private flushingStrokeLayerId: LayerId | null = null;
   private viewportCtxCache = new WeakMap<
     HTMLCanvasElement,
     CanvasRenderingContext2D
@@ -403,7 +421,7 @@ export class InfiniteCanvasEngine {
           height: Math.max(1, Math.round(bounds.height)),
         }
       : null;
-    this.strokeCompositeCache = null;
+    this.invalidateCompositeCache();
   }
 
   public getPageBounds(): PageBounds | null {
@@ -415,7 +433,7 @@ export class InfiniteCanvasEngine {
       Number.isFinite(scale) && scale > 0 ? Math.max(0.5, Math.min(4, scale)) : 1;
     if (this.worldDensityScale !== next) {
       this.worldDensityScale = next;
-      this.strokeCompositeCache = null;
+      this.invalidateCompositeCache();
     }
   }
 
@@ -429,6 +447,7 @@ export class InfiniteCanvasEngine {
 
   public invalidateCompositeCache(): void {
     this.strokeCompositeCache = null;
+    this.activeStrokeDirtyTileKeys.clear();
   }
 
   private resetLayerMaps(): void {
@@ -440,7 +459,7 @@ export class InfiniteCanvasEngine {
       tileMap.clear();
     }
     this.layerTiles.clear();
-    this.strokeCompositeCache = null;
+    this.invalidateCompositeCache();
   }
 
   private ensureLayerMap(layerId: LayerId): Map<string, HTMLCanvasElement> {
@@ -641,7 +660,7 @@ export class InfiniteCanvasEngine {
         after: cloneLayerStructureSnapshot(after),
       },
     };
-    this.strokeCompositeCache = null;
+    this.invalidateCompositeCache();
     this.finalizeHistoryEntry(entry);
   }
 
@@ -674,7 +693,7 @@ export class InfiniteCanvasEngine {
       }
     }
     this.layerTiles.delete(layerId);
-    this.strokeCompositeCache = null;
+    this.invalidateCompositeCache();
     this.finalizeHistoryEntry(entry);
   }
 
@@ -699,7 +718,7 @@ export class InfiniteCanvasEngine {
     }
 
     if (entry.layerState || entry.tiles.size > 0) {
-      this.strokeCompositeCache = null;
+      this.invalidateCompositeCache();
     }
 
     this.redoStack.push(entry);
@@ -739,7 +758,7 @@ export class InfiniteCanvasEngine {
     }
 
     if (entry.layerState || entry.tiles.size > 0) {
-      this.strokeCompositeCache = null;
+      this.invalidateCompositeCache();
     }
 
     this.undoStack.push(entry);
@@ -772,6 +791,7 @@ export class InfiniteCanvasEngine {
       layerMap.delete(key);
     }
     this.finalizeHistoryEntry(entry);
+    this.invalidateCompositeCache();
   }
 
   public hasLayerPixels(layerId: LayerId): boolean {
@@ -810,6 +830,7 @@ export class InfiniteCanvasEngine {
       this.activeGradientSession = null;
     }
     this.layerTiles.delete(layerId);
+    this.invalidateCompositeCache();
 
     const prefix = `${layerId}|`;
     for (const key of Array.from(this.dirtyTileKeys)) {
@@ -1673,6 +1694,18 @@ export class InfiniteCanvasEngine {
         }
         drawFn(ctx, tileBounds);
         ctx.restore();
+
+        if (!targetMap) {
+          if (
+            (this.activeStroke && this.activeStroke.layerId === layerId) ||
+            this.flushingStrokeLayerId === layerId
+          ) {
+            this.activeStrokeDirtyTileKeys.add(tileLocalKey(tx, ty));
+          } else if (this.strokeCompositeCache) {
+            // Non-stroke mutation (fill, gradient, paste, transform commit, etc.)
+            this.invalidateCompositeCache();
+          }
+        }
       }
     }
   }
@@ -1914,7 +1947,12 @@ export class InfiniteCanvasEngine {
       window.clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
-    this.invalidateCompositeCache();
+    if (
+      this.strokeCompositeCache &&
+      this.strokeCompositeCache.activeLayerId !== layerId
+    ) {
+      this.invalidateCompositeCache();
+    }
 
     const globalPressure =
       options?.globalPressure ?? createDefaultGlobalPressureSettings();
@@ -2057,12 +2095,21 @@ export class InfiniteCanvasEngine {
       prevY = qy;
     }
 
-    const minSeg = Math.min(0.22, 0.3 / Math.max(1, stroke.zoom));
+    const minSeg =
+      stroke.zoom < 1
+        ? Math.min(0.65, 0.22 / Math.max(0.1, stroke.zoom))
+        : Math.min(0.22, 0.3 / Math.max(1, stroke.zoom));
     if (curveLen < minSeg) return;
 
     const baseRadius = Math.max(0.5, stroke.settings.size * 0.5);
     const zoomInv = 1 / Math.max(1, stroke.zoom);
-    let stepDist = clamp(baseRadius * 0.24, 0.34 * zoomInv, 2.6);
+    // When zoomed out on high-DPI pages (e.g. 350dpi full-page fit at zoom ~0.25-0.45),
+    // gently adapt spacing to screen pixel density while preserving seamless overlap at 100% zoom.
+    const zoomOutBoost =
+      stroke.zoom < 1 ? clamp(1 / Math.max(0.15, stroke.zoom), 1, 3.0) : 1;
+    const zoomOutSoftBoost =
+      stroke.zoom < 1 ? clamp(1 / Math.sqrt(Math.max(0.15, stroke.zoom)), 1, 1.65) : 1;
+    let stepDist = clamp(baseRadius * 0.24 * zoomOutSoftBoost, 0.34 * zoomInv, 2.6 * zoomOutSoftBoost);
     const customStamp = stroke.customStamp;
     if (customStamp) {
       stepDist = clamp(
@@ -2071,27 +2118,57 @@ export class InfiniteCanvasEngine {
         Math.max(4.5, baseRadius * 6)
       );
     } else if (stroke.tool === 'pen' && stroke.settings.penVariant === 'pencil') {
-      // Calibrated pencil spacing (~3.5-5x overlap) so flow-compensated alpha never quantizes out
+      // Calibrated pencil spacing (~3.5-5x overlap) so flow-compensated alpha never quantizes out.
+      // At zoom < 1, widen gently up to 0.56*r (still >= 3.5x diameter overlap, zero beading at 100%).
       const tiltBoost =
         stroke.settings.pencilTiltEnabled &&
         Math.max(startTiltAmount, endTiltAmount) > 0.05
           ? 1 + Math.max(startTiltAmount, endTiltAmount) * 0.35
           : 1;
-      stepDist = clamp(baseRadius * 0.34 * tiltBoost, 0.48 * zoomInv, 3.8);
+      const pencilRatio = 0.34 * zoomOutSoftBoost;
+      const pencilMin =
+        stroke.zoom < 1
+          ? Math.min(Math.max(0.48, baseRadius * 0.62), 0.48 * zoomOutSoftBoost)
+          : 0.48 * zoomInv;
+      stepDist = clamp(
+        baseRadius * pencilRatio * tiltBoost,
+        pencilMin,
+        3.8 * zoomOutSoftBoost
+      );
     } else if (stroke.tool === 'pen' && stroke.settings.penVariant === 'ink') {
-      // Smooth variable-width capsules stay crisp even at wider sub-steps while preserving fine curves
-      stepDist = clamp(baseRadius * 0.28, 0.35 * zoomInv, 2.8);
+      // Variable-width capsules form a continuous solid hull (zero gaps at any zoom),
+      // so zoomed-out strokes can use wider chord steps with identical visual smoothness.
+      stepDist = clamp(
+        baseRadius * 0.28 * Math.min(zoomOutBoost, 2.2),
+        0.35 * zoomInv * zoomOutBoost,
+        2.8 * zoomOutBoost
+      );
     } else if (stroke.tool === 'eraser') {
-      stepDist = clamp(baseRadius * 0.28, 0.45 * zoomInv, 3.2);
+      stepDist = clamp(
+        baseRadius * 0.28 * Math.min(zoomOutBoost, 2.2),
+        0.45 * zoomInv * zoomOutBoost,
+        3.2 * zoomOutBoost
+      );
     } else if (stroke.tool === 'watercolor') {
-      stepDist = Math.max(1.0, baseRadius * 0.26);
+      stepDist = Math.max(
+        1.0 * zoomOutSoftBoost,
+        baseRadius * Math.min(0.44, 0.26 * zoomOutSoftBoost)
+      );
     } else if (stroke.tool === 'oil') {
-      stepDist = clamp(baseRadius * 0.25, 1.2, 4.2);
+      stepDist = clamp(
+        baseRadius * Math.min(0.42, 0.25 * zoomOutSoftBoost),
+        1.2 * zoomOutSoftBoost,
+        4.2 * zoomOutSoftBoost
+      );
     } else if (stroke.tool === 'spray') {
-      stepDist =
+      const baseAirStep =
         stroke.settings.airbrushMode === 'blur'
           ? computeAirbrushBlurStepDist(baseRadius)
           : computeAirbrushPaintStepDist(baseRadius);
+      stepDist = Math.min(
+        Math.max(baseAirStep, baseRadius * 0.55),
+        baseAirStep * zoomOutSoftBoost
+      );
     }
 
     // Carry over arc-length residual so spacing stays mathematically uniform across pointer intervals
@@ -3059,9 +3136,14 @@ export class InfiniteCanvasEngine {
     this.activeStroke = null;
     this.activeMirrorStrokes = [];
 
-    this.flushStrokeBranchTail(stroke);
-    for (let i = 0; i < mirrors.length; i++) {
-      this.flushStrokeBranchTail(mirrors[i].stroke);
+    this.flushingStrokeLayerId = stroke.layerId;
+    try {
+      this.flushStrokeBranchTail(stroke);
+      for (let i = 0; i < mirrors.length; i++) {
+        this.flushStrokeBranchTail(mirrors[i].stroke);
+      }
+    } finally {
+      this.flushingStrokeLayerId = null;
     }
 
     // Commit temporary semi-transparent ink stroke tiles onto actual layer tiles once
@@ -3083,6 +3165,7 @@ export class InfiniteCanvasEngine {
           ctx.drawImage(iTile, 0, 0);
           ctx.restore();
         }
+        this.activeStrokeDirtyTileKeys.add(lKey);
       }
     }
 
@@ -3105,10 +3188,11 @@ export class InfiniteCanvasEngine {
           ctx.drawImage(wTile, 0, 0);
           ctx.restore();
         }
+        this.activeStrokeDirtyTileKeys.add(lKey);
       }
     }
 
-    this.invalidateCompositeCache();
+    // Keep strokeCompositeCache warm for rapid consecutive strokes & instant pen-up compositing
     this.finalizeHistoryEntry(stroke.activeHistory);
     if (this.dirtyTileKeys.size > 0 && this.persistTimer === null) {
       this.schedulePersist();
@@ -4872,6 +4956,170 @@ export class InfiniteCanvasEngine {
     ctx.restore();
   }
 
+  private buildActiveLayerCache(
+    existingCanvas: HTMLCanvasElement | undefined,
+    layerId: LayerId,
+    visibleTileRange: {
+      minTx: number;
+      maxTx: number;
+      minTy: number;
+      maxTy: number;
+    },
+    screenScale: number
+  ): StrokeActiveLayerCache | null {
+    let minTx = visibleTileRange.minTx;
+    let maxTx = visibleTileRange.maxTx;
+    let minTy = visibleTileRange.minTy;
+    let maxTy = visibleTileRange.maxTy;
+    if (this.pageBounds) {
+      const pageMaxTx = Math.floor(
+        Math.max(0, this.pageBounds.width - 1) / TILE_SIZE
+      );
+      const pageMaxTy = Math.floor(
+        Math.max(0, this.pageBounds.height - 1) / TILE_SIZE
+      );
+      minTx = Math.max(0, minTx);
+      minTy = Math.max(0, minTy);
+      maxTx = Math.min(pageMaxTx, maxTx);
+      maxTy = Math.min(pageMaxTy, maxTy);
+    }
+    if (minTx > maxTx || minTy > maxTy) return null;
+
+    const cols = maxTx - minTx + 1;
+    const rows = maxTy - minTy + 1;
+    const maxStitchDim = 2560;
+    let div = 1;
+    while (
+      div < 32 &&
+      (cols * (TILE_SIZE / div) > maxStitchDim ||
+        rows * (TILE_SIZE / div) > maxStitchDim)
+    ) {
+      div *= 2;
+    }
+    if (screenScale > 0) {
+      while (
+        div < 16 &&
+        1 / (div * 2) >= screenScale * 1.15 &&
+        TILE_SIZE / (div * 2) >= 32
+      ) {
+        div *= 2;
+      }
+    }
+
+    const tileStep = TILE_SIZE / div;
+    const width = cols * tileStep;
+    const height = rows * tileStep;
+
+    const canvas = existingCanvas ?? document.createElement('canvas');
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const aCtx = canvas.getContext('2d');
+    if (!aCtx) return null;
+
+    aCtx.setTransform(1, 0, 0, 1, 0, 0);
+    aCtx.globalAlpha = 1;
+    aCtx.globalCompositeOperation = 'source-over';
+    aCtx.clearRect(0, 0, width, height);
+
+    const tileMap = this.layerTiles.get(layerId);
+    if (tileMap && tileMap.size > 0) {
+      if (div === 1) {
+        aCtx.imageSmoothingEnabled = false;
+      } else {
+        aCtx.imageSmoothingEnabled = true;
+        aCtx.imageSmoothingQuality = 'medium';
+      }
+      for (let ty = minTy; ty <= maxTy; ty++) {
+        for (let tx = minTx; tx <= maxTx; tx++) {
+          const tile = tileMap.get(tileLocalKey(tx, ty));
+          if (!tile) continue;
+          const dx = (tx - minTx) * tileStep;
+          const dy = (ty - minTy) * tileStep;
+          if (div === 1) {
+            aCtx.drawImage(tile, dx, dy);
+          } else {
+            aCtx.drawImage(
+              tile,
+              0,
+              0,
+              TILE_SIZE,
+              TILE_SIZE,
+              dx,
+              dy,
+              tileStep,
+              tileStep
+            );
+          }
+        }
+      }
+    }
+
+    return {
+      canvas,
+      minTx,
+      maxTx,
+      minTy,
+      maxTy,
+      div,
+      tileStep,
+      width,
+      height,
+    };
+  }
+
+  private syncActiveLayerCache(
+    activeCache: StrokeActiveLayerCache,
+    layerId: LayerId
+  ): void {
+    if (this.activeStrokeDirtyTileKeys.size === 0) return;
+    const aCtx = activeCache.canvas.getContext('2d');
+    if (!aCtx) return;
+
+    const tileMap = this.layerTiles.get(layerId);
+    const {minTx, maxTx, minTy, maxTy, div, tileStep} = activeCache;
+
+    aCtx.save();
+    aCtx.setTransform(1, 0, 0, 1, 0, 0);
+    aCtx.globalAlpha = 1;
+    aCtx.globalCompositeOperation = 'source-over';
+    if (div === 1) {
+      aCtx.imageSmoothingEnabled = false;
+    } else {
+      aCtx.imageSmoothingEnabled = true;
+      aCtx.imageSmoothingQuality = 'medium';
+    }
+
+    for (const localKey of this.activeStrokeDirtyTileKeys) {
+      const {tx, ty} = parseTileLocalKey(localKey);
+      if (tx < minTx || tx > maxTx || ty < minTy || ty > maxTy) continue;
+      const dx = (tx - minTx) * tileStep;
+      const dy = (ty - minTy) * tileStep;
+      aCtx.clearRect(dx, dy, tileStep, tileStep);
+      const tile = tileMap?.get(localKey);
+      if (tile) {
+        if (div === 1) {
+          aCtx.drawImage(tile, dx, dy);
+        } else {
+          aCtx.drawImage(
+            tile,
+            0,
+            0,
+            TILE_SIZE,
+            TILE_SIZE,
+            dx,
+            dy,
+            tileStep,
+            tileStep
+          );
+        }
+      }
+    }
+    aCtx.restore();
+    this.activeStrokeDirtyTileKeys.clear();
+  }
+
   private renderSingleLayerLive(
     ctx: CanvasRenderingContext2D,
     layer: LayerConfig,
@@ -4882,16 +5130,34 @@ export class InfiniteCanvasEngine {
       minTy: number;
       maxTy: number;
     },
-    screenScale: number
+    screenScale: number,
+    activeLayerCache?: StrokeActiveLayerCache | null
   ): void {
     const tileMap = this.layerTiles.get(layer.id);
 
     ctx.save();
     ctx.globalAlpha = layer.opacity;
-    this.drawTileMapSeamless(ctx, tileMap, visibleTileRange, {
-      maxStitchDim: 2560,
-      desiredScreenScale: screenScale,
-    });
+    if (activeLayerCache) {
+      this.syncActiveLayerCache(activeLayerCache, layer.id);
+      const cols = activeLayerCache.maxTx - activeLayerCache.minTx + 1;
+      const rows = activeLayerCache.maxTy - activeLayerCache.minTy + 1;
+      ctx.drawImage(
+        activeLayerCache.canvas,
+        0,
+        0,
+        activeLayerCache.width,
+        activeLayerCache.height,
+        activeLayerCache.minTx * TILE_SIZE,
+        activeLayerCache.minTy * TILE_SIZE,
+        cols * TILE_SIZE,
+        rows * TILE_SIZE
+      );
+    } else {
+      this.drawTileMapSeamless(ctx, tileMap, visibleTileRange, {
+        maxStitchDim: 2560,
+        desiredScreenScale: screenScale,
+      });
+    }
 
     // Live semi-transparent ink preview layer before stroke commits
     if (
@@ -5039,7 +5305,8 @@ export class InfiniteCanvasEngine {
       maxTy: number;
     },
     screenScale: number,
-    grid?: BoardGridSettings
+    grid?: BoardGridSettings,
+    allowBuild = true
   ): StrokeCompositeCache | null {
     const activeIdx = layers.findIndex((l) => l.id === activeLayerId);
     if (activeIdx < 0) return null;
@@ -5071,6 +5338,9 @@ export class InfiniteCanvasEngine {
 
     if (this.strokeCompositeCache && this.strokeCompositeCache.key === key) {
       return this.strokeCompositeCache;
+    }
+    if (!allowBuild) {
+      return null;
     }
 
     const belowCanvas =
@@ -5163,11 +5433,21 @@ export class InfiniteCanvasEngine {
       }
     }
 
+    const activeLayer = this.buildActiveLayerCache(
+      this.strokeCompositeCache?.activeLayer?.canvas,
+      activeLayerId,
+      visibleTileRange,
+      screenScale
+    );
+    this.activeStrokeDirtyTileKeys.clear();
+
     this.strokeCompositeCache = {
       key,
+      activeLayerId,
       belowCanvas,
       aboveCanvas,
       hasAboveLayers,
+      activeLayer,
     };
     return this.strokeCompositeCache;
   }
@@ -5188,7 +5468,7 @@ export class InfiniteCanvasEngine {
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
-      this.strokeCompositeCache = null;
+      this.invalidateCompositeCache();
     }
 
     const ctx = this.getViewportContext(
@@ -5201,12 +5481,18 @@ export class InfiniteCanvasEngine {
     const visibleTileRange = getTileRangeForBounds(visibleBounds);
     const screenScale = camera.zoom * dpr;
 
-    // O(1) active-stroke fast path: cache static layers above & below the active layer
-    // so multi-layer boards (up to 20 layers) stay silky-smooth at 60–120fps on pen displays
-    if (this.activeStroke && !this.floatingTransform) {
-      const activeLayer = layers.find(
-        (l) => l.id === this.activeStroke!.layerId
-      );
+    // O(dirty tiles) fast path: cache static layers above & below AND incrementally
+    // patch only dirty tiles on the active layer (also stays warm across rapid strokes & pen-up).
+    const cachedLayerId =
+      this.activeStroke?.layerId ??
+      this.strokeCompositeCache?.activeLayerId ??
+      null;
+    if (
+      cachedLayerId &&
+      !this.floatingTransform &&
+      !this.activeGradientSession
+    ) {
+      const activeLayer = layers.find((l) => l.id === cachedLayerId);
       if (activeLayer && activeLayer.visible && activeLayer.opacity > 0) {
         const cache = this.ensureStrokeCompositeCache(
           targetW,
@@ -5221,7 +5507,8 @@ export class InfiniteCanvasEngine {
           visibleBounds,
           visibleTileRange,
           screenScale,
-          grid
+          grid,
+          this.activeStroke !== null
         );
         if (cache) {
           ctx.save();
@@ -5245,7 +5532,8 @@ export class InfiniteCanvasEngine {
               activeLayer,
               camera,
               visibleTileRange,
-              screenScale
+              screenScale,
+              cache.activeLayer
             );
             ctx.restore();
           } else {
@@ -5254,7 +5542,8 @@ export class InfiniteCanvasEngine {
               activeLayer,
               camera,
               visibleTileRange,
-              screenScale
+              screenScale,
+              cache.activeLayer
             );
           }
 
@@ -5584,7 +5873,7 @@ export class InfiniteCanvasEngine {
     }
 
     this.layerTiles.delete(upperLayerId);
-    this.strokeCompositeCache = null;
+    this.invalidateCompositeCache();
     this.finalizeHistoryEntry(entry);
     return true;
   }

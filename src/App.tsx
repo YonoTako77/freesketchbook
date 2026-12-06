@@ -1615,12 +1615,15 @@ export default function App() {
   // Synchronous viewport paint helper (shared by rAF loop and low-latency pen input)
   const lastDrawEventTimeStampRef = useRef<number>(-1);
   const lastDrawEventSourceRef = useRef<'down' | 'raw' | 'move'>('down');
+  const lastViewportRenderMsRef = useRef<number>(0);
+  const lastViewportRenderAtRef = useRef<number>(0);
 
   const renderViewportNow = useCallback(() => {
     const canvas = canvasRef.current;
     const engine = engineRef.current;
     const board = activeBoardRef.current;
     if (!canvas || !engine || !board) return;
+    const t0 = performance.now();
     engine.renderToViewport(
       canvas,
       viewportRef.current.vw,
@@ -1631,8 +1634,49 @@ export default function App() {
       resolveBoardGridSettings(board.grid),
       {desynchronized: globalPressureRef.current.desynchronizedCanvas}
     );
+    const t1 = performance.now();
+    lastViewportRenderMsRef.current = t1 - t0;
+    lastViewportRenderAtRef.current = t1;
     needsRenderRef.current = false;
   }, []);
+
+  /**
+   * Schedules or executes viewport repaint after ingesting pointer samples.
+   * Pointer input (including pointerrawupdate + getCoalescedEvents) is ALWAYS ingested
+   * immediately at full hardware rate, while tablet/touch browsers and high-DPI pages
+   * coalesce viewport presentation cleanly to VSync (60/120Hz rAF) to avoid redundant
+   * sub-VSync compositing stalls.
+   */
+  const scheduleDrawViewportRender = useCallback(
+    (source: 'down' | 'raw' | 'move') => {
+      if (globalPressureRef.current.responsePriority !== 'low-latency') {
+        requestRender();
+        return;
+      }
+      // On touch/tablet browsers (iPadOS Safari / Android Chrome), presentation is strictly
+      // VSync-bound, so synchronous sub-VSync repaints during pointermove/rawupdate waste GPU
+      // budget and starve upcoming pointer events.
+      if (isTouchDevice) {
+        requestRender();
+        return;
+      }
+      const book = activeBookRef.current;
+      const isHighResPage =
+        book !== null && book.pageWidth * book.pageHeight >= 4_500_000;
+      const now = performance.now();
+      const sinceLastPaint = now - lastViewportRenderAtRef.current;
+      if (
+        isHighResPage ||
+        lastViewportRenderMsRef.current >= 5.0 ||
+        (source === 'raw' && sinceLastPaint < 4.5)
+      ) {
+        requestRender();
+        return;
+      }
+      renderViewportNow();
+    },
+    [isTouchDevice, renderViewportNow, requestRender]
+  );
 
   // Main 60fps RAF render loop (only paints when dirty)
   useEffect(() => {
@@ -7260,11 +7304,7 @@ export default function App() {
         symmetryTransforms,
       }
     );
-    if (globalPressureRef.current.responsePriority === 'low-latency') {
-      renderViewportNow();
-    } else {
-      requestRender();
-    }
+    scheduleDrawViewportRender('down');
   };
 
   const processDrawPointerEvent = useCallback(
@@ -7367,14 +7407,10 @@ export default function App() {
       }
 
       if (didAppend) {
-        if (globalPressureRef.current.responsePriority === 'low-latency') {
-          renderViewportNow();
-        } else {
-          requestRender();
-        }
+        scheduleDrawViewportRender(source);
       }
     },
-    [renderViewportNow, requestRender]
+    [scheduleDrawViewportRender]
   );
 
   // Native pointerrawupdate listener for immediate sub-VSync pen tablet input
