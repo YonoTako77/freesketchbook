@@ -120,8 +120,8 @@ interface TileSnapshot {
   layerId: LayerId;
   tx: number;
   ty: number;
-  before: ImageData | null;
-  after?: ImageData | null;
+  before: HTMLCanvasElement | null;
+  after?: HTMLCanvasElement | null;
 }
 
 interface HistoryEntry {
@@ -282,10 +282,98 @@ function createTileCanvas(): HTMLCanvasElement {
   return c;
 }
 
+function cloneTileCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
+  const copy = createTileCanvas();
+  const ctx = copy.getContext('2d');
+  if (ctx) {
+    ctx.drawImage(src, 0, 0);
+  }
+  return copy;
+}
+
+function restoreTileFromSnapshot(
+  dest: HTMLCanvasElement,
+  snapshot: HTMLCanvasElement
+): void {
+  const ctx = dest.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+  ctx.drawImage(snapshot, 0, 0);
+  ctx.restore();
+}
+
+function releaseCanvasBackingStore(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function releaseTileSnapshot(snap: TileSnapshot): void {
+  releaseCanvasBackingStore(snap.before);
+  snap.before = null;
+  releaseCanvasBackingStore(snap.after);
+  snap.after = null;
+}
+
+function releaseHistoryEntry(entry: HistoryEntry): void {
+  for (const snap of entry.tiles.values()) {
+    releaseTileSnapshot(snap);
+  }
+  entry.tiles.clear();
+}
+
+function countHistoryEntrySnapshotCanvases(entry: HistoryEntry): number {
+  let count = 0;
+  for (const snap of entry.tiles.values()) {
+    if (snap.before) count++;
+    if (snap.after) count++;
+  }
+  return count;
+}
+
+function detectTouchPointerDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.matchMedia?.('(pointer: coarse)').matches) return true;
+  } catch {
+    // Ignore unsupported media query
+  }
+  return typeof navigator !== 'undefined' && (navigator.maxTouchPoints ?? 0) > 0;
+}
+
+/**
+ * Shared CPU-optimized scratch canvas for tile pixel readback (empty check, eyedropper,
+ * oil bristle sampling). Reading from this dedicated scratch canvas instead of calling
+ * getImageData directly on layer tiles keeps layer tiles on the GPU 2D backend.
+ */
+let sharedTileReadbackCanvas: HTMLCanvasElement | null = null;
+let sharedTileReadbackCtx: CanvasRenderingContext2D | null = null;
+
+function getSharedTileReadbackCtx(): CanvasRenderingContext2D | null {
+  if (!sharedTileReadbackCanvas) {
+    sharedTileReadbackCanvas = document.createElement('canvas');
+    sharedTileReadbackCanvas.width = TILE_SIZE;
+    sharedTileReadbackCanvas.height = TILE_SIZE;
+    sharedTileReadbackCtx = sharedTileReadbackCanvas.getContext('2d', {
+      willReadFrequently: true,
+    });
+  }
+  return sharedTileReadbackCtx;
+}
+
 function isCanvasEmpty(canvas: HTMLCanvasElement): boolean {
-  const ctx = canvas.getContext('2d', {willReadFrequently: true});
-  if (!ctx) return true;
-  const data = ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
+  const rCtx = getSharedTileReadbackCtx();
+  if (!rCtx) return true;
+  rCtx.setTransform(1, 0, 0, 1, 0, 0);
+  rCtx.globalAlpha = 1;
+  rCtx.globalCompositeOperation = 'source-over';
+  rCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+  rCtx.drawImage(canvas, 0, 0);
+  const data = rCtx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
   for (let i = 3; i < data.length; i += 16) {
     if (data[i] !== 0) return false;
   }
@@ -352,6 +440,7 @@ export class InfiniteCanvasEngine {
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
   private historyLimit = DEFAULT_HISTORY_LIMIT;
+  private maxHistorySnapshotCanvases = detectTouchPointerDevice() ? 140 : 320;
   private activeStroke: ActiveStrokeState | null = null;
   private activeMirrorStrokes: Array<{
     stroke: ActiveStrokeState;
@@ -495,18 +584,69 @@ export class InfiniteCanvasEngine {
     return this.historyLimit;
   }
 
+  private releaseHistoryStack(stack: HistoryEntry[]): void {
+    for (let i = 0; i < stack.length; i++) {
+      releaseHistoryEntry(stack[i]);
+    }
+    stack.length = 0;
+  }
+
+  private trimHistoryStackToLimit(stack: HistoryEntry[], limit: number): boolean {
+    if (stack.length <= limit) return false;
+    const evicted = stack.splice(0, stack.length - limit);
+    for (let i = 0; i < evicted.length; i++) {
+      releaseHistoryEntry(evicted[i]);
+    }
+    return true;
+  }
+
+  /**
+   * Keeps total GPU canvas backing-store memory used by Undo/Redo tile snapshots
+   * within a safe per-platform ceiling (especially important for iPadOS Safari's
+   * total canvas memory limit on 350dpi multi-layer pages) while always keeping
+   * at least the 3 most recent undo steps.
+   */
+  private enforceHistoryCanvasBudget(): void {
+    let total = 0;
+    for (let i = 0; i < this.undoStack.length; i++) {
+      total += countHistoryEntrySnapshotCanvases(this.undoStack[i]);
+    }
+    for (let i = 0; i < this.redoStack.length; i++) {
+      total += countHistoryEntrySnapshotCanvases(this.redoStack[i]);
+    }
+    if (total <= this.maxHistorySnapshotCanvases) return;
+
+    while (
+      total > this.maxHistorySnapshotCanvases &&
+      this.redoStack.length > 0
+    ) {
+      const oldestRedo = this.redoStack.shift()!;
+      total -= countHistoryEntrySnapshotCanvases(oldestRedo);
+      releaseHistoryEntry(oldestRedo);
+    }
+
+    const minPreservedUndo = 3;
+    while (
+      total > this.maxHistorySnapshotCanvases &&
+      this.undoStack.length > minPreservedUndo
+    ) {
+      const oldestUndo = this.undoStack.shift()!;
+      total -= countHistoryEntrySnapshotCanvases(oldestUndo);
+      releaseHistoryEntry(oldestUndo);
+    }
+  }
+
   public setHistoryLimit(limit: number): void {
     const next = normalizeHistoryLimit(limit);
     this.historyLimit = next;
     let trimmed = false;
-    if (this.undoStack.length > next) {
-      this.undoStack.splice(0, this.undoStack.length - next);
+    if (this.trimHistoryStackToLimit(this.undoStack, next)) {
       trimmed = true;
     }
-    if (this.redoStack.length > next) {
-      this.redoStack.splice(0, this.redoStack.length - next);
+    if (this.trimHistoryStackToLimit(this.redoStack, next)) {
       trimmed = true;
     }
+    this.enforceHistoryCanvasBudget();
     if (trimmed) {
       this.onHistoryChange?.();
     }
@@ -534,8 +674,8 @@ export class InfiniteCanvasEngine {
     this.boardId = boardId;
     this.resetLayerMaps();
     this.dirtyTileKeys.clear();
-    this.undoStack = [];
-    this.redoStack = [];
+    this.releaseHistoryStack(this.undoStack);
+    this.releaseHistoryStack(this.redoStack);
     this.activeStroke = null;
     this.selectionMask = null;
     this.floatingTransform = null;
@@ -550,7 +690,7 @@ export class InfiniteCanvasEngine {
         try {
           const bitmap = await createImageBitmap(rec.blob);
           const canvas = createTileCanvas();
-          const ctx = canvas.getContext('2d', {willReadFrequently: true});
+          const ctx = canvas.getContext('2d');
           if (ctx) {
             ctx.drawImage(bitmap, 0, 0);
           }
@@ -589,13 +729,9 @@ export class InfiniteCanvasEngine {
     if (entry.tiles.has(hKey)) return;
 
     const existing = this.layerTiles.get(layerId)?.get(tileLocalKey(tx, ty));
-    let before: ImageData | null = null;
-    if (existing) {
-      const ctx = existing.getContext('2d', {willReadFrequently: true});
-      if (ctx) {
-        before = ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE);
-      }
-    }
+    const before: HTMLCanvasElement | null = existing
+      ? cloneTileCanvas(existing)
+      : null;
     entry.tiles.set(hKey, {layerId, tx, ty, before});
   }
 
@@ -606,22 +742,14 @@ export class InfiniteCanvasEngine {
       const tile = this.layerTiles
         .get(snap.layerId)
         ?.get(tileLocalKey(snap.tx, snap.ty));
-      if (tile) {
-        const ctx = tile.getContext('2d', {willReadFrequently: true});
-        snap.after = ctx
-          ? ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE)
-          : null;
-      } else {
-        snap.after = null;
-      }
+      snap.after = tile ? cloneTileCanvas(tile) : null;
       this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
     }
 
     this.undoStack.push(entry);
-    if (this.undoStack.length > this.historyLimit) {
-      this.undoStack.splice(0, this.undoStack.length - this.historyLimit);
-    }
-    this.redoStack = [];
+    this.trimHistoryStackToLimit(this.undoStack, this.historyLimit);
+    this.releaseHistoryStack(this.redoStack);
+    this.enforceHistoryCanvasBudget();
     this.onHistoryChange?.();
     if (entry.tiles.size > 0) {
       this.schedulePersist();
@@ -634,12 +762,14 @@ export class InfiniteCanvasEngine {
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.before) {
         const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
-        const ctx = tile.getContext('2d', {willReadFrequently: true});
-        ctx?.putImageData(snap.before, 0, 0);
+        restoreTileFromSnapshot(tile, snap.before);
       } else {
+        const existing = layerMap.get(lKey);
         layerMap.delete(lKey);
+        releaseCanvasBackingStore(existing);
       }
     }
+    releaseHistoryEntry(entry);
   }
 
   public hasActiveStroke(): boolean {
@@ -689,7 +819,9 @@ export class InfiniteCanvasEngine {
       for (const key of Array.from(layerMap.keys())) {
         const {tx, ty} = parseTileLocalKey(key);
         this.snapshotTileForHistory(entry, layerId, tx, ty);
+        const removed = layerMap.get(key);
         layerMap.delete(key);
+        releaseCanvasBackingStore(removed);
       }
     }
     this.layerTiles.delete(layerId);
@@ -709,10 +841,11 @@ export class InfiniteCanvasEngine {
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.before) {
         const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
-        const ctx = tile.getContext('2d', {willReadFrequently: true});
-        ctx?.putImageData(snap.before, 0, 0);
+        restoreTileFromSnapshot(tile, snap.before);
       } else {
+        const existing = layerMap.get(lKey);
         layerMap.delete(lKey);
+        releaseCanvasBackingStore(existing);
       }
       this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
     }
@@ -722,9 +855,8 @@ export class InfiniteCanvasEngine {
     }
 
     this.redoStack.push(entry);
-    if (this.redoStack.length > this.historyLimit) {
-      this.redoStack.splice(0, this.redoStack.length - this.historyLimit);
-    }
+    this.trimHistoryStackToLimit(this.redoStack, this.historyLimit);
+    this.enforceHistoryCanvasBudget();
     this.onHistoryChange?.();
     if (!options?.deferPersist && entry.tiles.size > 0) {
       this.schedulePersist();
@@ -749,10 +881,11 @@ export class InfiniteCanvasEngine {
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.after) {
         const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
-        const ctx = tile.getContext('2d', {willReadFrequently: true});
-        ctx?.putImageData(snap.after, 0, 0);
+        restoreTileFromSnapshot(tile, snap.after);
       } else {
+        const existing = layerMap.get(lKey);
         layerMap.delete(lKey);
+        releaseCanvasBackingStore(existing);
       }
       this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
     }
@@ -762,9 +895,8 @@ export class InfiniteCanvasEngine {
     }
 
     this.undoStack.push(entry);
-    if (this.undoStack.length > this.historyLimit) {
-      this.undoStack.splice(0, this.undoStack.length - this.historyLimit);
-    }
+    this.trimHistoryStackToLimit(this.undoStack, this.historyLimit);
+    this.enforceHistoryCanvasBudget();
     this.onHistoryChange?.();
     if (!options?.deferPersist && entry.tiles.size > 0) {
       this.schedulePersist();
@@ -788,7 +920,9 @@ export class InfiniteCanvasEngine {
     for (const key of Array.from(layerMap.keys())) {
       const {tx, ty} = parseTileLocalKey(key);
       this.snapshotTileForHistory(entry, layerId, tx, ty);
+      const removed = layerMap.get(key);
       layerMap.delete(key);
+      releaseCanvasBackingStore(removed);
     }
     this.finalizeHistoryEntry(entry);
     this.invalidateCompositeCache();
@@ -829,6 +963,12 @@ export class InfiniteCanvasEngine {
     if (this.activeGradientSession?.layerId === layerId) {
       this.activeGradientSession = null;
     }
+    const removedMap = this.layerTiles.get(layerId);
+    if (removedMap) {
+      for (const tile of removedMap.values()) {
+        releaseCanvasBackingStore(tile);
+      }
+    }
     this.layerTiles.delete(layerId);
     this.invalidateCompositeCache();
 
@@ -844,10 +984,11 @@ export class InfiniteCanvasEngine {
       for (const entry of stack) {
         for (const [hKey, snap] of Array.from(entry.tiles.entries())) {
           if (snap.layerId === layerId) {
+            releaseTileSnapshot(snap);
             entry.tiles.delete(hKey);
           }
         }
-        if (entry.tiles.size > 0) {
+        if (entry.tiles.size > 0 || entry.layerState) {
           next.push(entry);
         }
       }
@@ -871,15 +1012,21 @@ export class InfiniteCanvasEngine {
 
     const lx = clamp(Math.floor(wx - tx * TILE_SIZE), 0, TILE_SIZE - 1);
     const ly = clamp(Math.floor(wy - ty * TILE_SIZE), 0, TILE_SIZE - 1);
-    const ctx = tile.getContext('2d', {willReadFrequently: true});
-    if (!ctx) return null;
-    const data = ctx.getImageData(lx, ly, 1, 1).data;
+    const rCtx = getSharedTileReadbackCtx();
+    if (!rCtx) return null;
+    rCtx.setTransform(1, 0, 0, 1, 0, 0);
+    rCtx.globalAlpha = 1;
+    rCtx.globalCompositeOperation = 'source-over';
+    rCtx.clearRect(0, 0, 1, 1);
+    rCtx.drawImage(tile, lx, ly, 1, 1, 0, 0, 1, 1);
+    const data = rCtx.getImageData(0, 0, 1, 1).data;
     return {r: data[0], g: data[1], b: data[2], a: data[3]};
   }
 
   /**
-   * Batched per-tile bounding-box readback so multi-bristle oil sampling
-   * executes at most 1 getImageData per touched tile instead of N separate calls.
+   * Batched per-tile bounding-box readback via the shared CPU readback scratch canvas
+   * so multi-bristle oil sampling executes at most 1 getImageData per touched tile
+   * without demoting GPU layer tiles to software rendering.
    */
   private sampleLayerPixelsBatch(
     layerId: LayerId,
@@ -914,11 +1061,12 @@ export class InfiniteCanvasEngine {
       group.push({index: i, lx, ly});
     }
 
+    const rCtx = getSharedTileReadbackCtx();
+    if (!rCtx) return results;
+
     for (const [key, group] of tileGroups.entries()) {
       const tile = layerMap.get(key);
       if (!tile) continue;
-      const ctx = tile.getContext('2d', {willReadFrequently: true});
-      if (!ctx) continue;
 
       let minX = TILE_SIZE;
       let minY = TILE_SIZE;
@@ -933,7 +1081,12 @@ export class InfiniteCanvasEngine {
 
       const w = maxX - minX + 1;
       const h = maxY - minY + 1;
-      const data = ctx.getImageData(minX, minY, w, h).data;
+      rCtx.setTransform(1, 0, 0, 1, 0, 0);
+      rCtx.globalAlpha = 1;
+      rCtx.globalCompositeOperation = 'source-over';
+      rCtx.clearRect(0, 0, w, h);
+      rCtx.drawImage(tile, minX, minY, w, h, 0, 0, w, h);
+      const data = rCtx.getImageData(0, 0, w, h).data;
 
       for (const item of group) {
         const off = ((item.ly - minY) * w + (item.lx - minX)) * 4;
@@ -1679,7 +1832,7 @@ export class InfiniteCanvasEngine {
           tile = this.getOrCreateTile(layerId, tx, ty);
         }
 
-        const ctx = tile.getContext('2d', {willReadFrequently: true});
+        const ctx = tile.getContext('2d');
         if (!ctx) continue;
 
         ctx.save();
@@ -2119,17 +2272,21 @@ export class InfiniteCanvasEngine {
       );
     } else if (stroke.tool === 'pen' && stroke.settings.penVariant === 'pencil') {
       // Calibrated pencil spacing (~3.5-5x overlap) so flow-compensated alpha never quantizes out.
-      // At zoom < 1, widen gently up to 0.56*r (still >= 3.5x diameter overlap, zero beading at 100%).
+      // For thin pencils (<=10px, baseRadius<=5px), use a slightly higher spacing ratio/floor
+      // to cut coreMask draw volume by ~25-40% while keeping seamless flow-compensated graphite.
+      // At zoom < 1, widen gently up to ~0.56*r (still >= 3.5x diameter overlap, zero beading at 100%).
       const tiltBoost =
         stroke.settings.pencilTiltEnabled &&
         Math.max(startTiltAmount, endTiltAmount) > 0.05
           ? 1 + Math.max(startTiltAmount, endTiltAmount) * 0.35
           : 1;
-      const pencilRatio = 0.34 * zoomOutSoftBoost;
+      const basePencilRatio = baseRadius <= 5 ? 0.42 : 0.34;
+      const pencilRatio = basePencilRatio * zoomOutSoftBoost;
+      const thinFloor = baseRadius <= 5 ? 0.56 : 0.48;
       const pencilMin =
         stroke.zoom < 1
-          ? Math.min(Math.max(0.48, baseRadius * 0.62), 0.48 * zoomOutSoftBoost)
-          : 0.48 * zoomInv;
+          ? Math.min(Math.max(thinFloor, baseRadius * 0.62), thinFloor * zoomOutSoftBoost)
+          : Math.max(thinFloor * zoomInv, baseRadius <= 5 ? 0.38 : 0);
       stepDist = clamp(
         baseRadius * pencilRatio * tiltBoost,
         pencilMin,
@@ -3157,7 +3314,7 @@ export class InfiniteCanvasEngine {
           ty
         );
         const destTile = this.getOrCreateTile(stroke.layerId, tx, ty);
-        const ctx = destTile.getContext('2d', {willReadFrequently: true});
+        const ctx = destTile.getContext('2d');
         if (ctx) {
           ctx.save();
           ctx.globalAlpha = clamp(stroke.settings.opacity, 0.05, 1);
@@ -3165,6 +3322,7 @@ export class InfiniteCanvasEngine {
           ctx.drawImage(iTile, 0, 0);
           ctx.restore();
         }
+        releaseCanvasBackingStore(iTile);
         this.activeStrokeDirtyTileKeys.add(lKey);
       }
     }
@@ -3180,7 +3338,7 @@ export class InfiniteCanvasEngine {
           ty
         );
         const destTile = this.getOrCreateTile(stroke.layerId, tx, ty);
-        const ctx = destTile.getContext('2d', {willReadFrequently: true});
+        const ctx = destTile.getContext('2d');
         if (ctx) {
           ctx.save();
           ctx.globalAlpha = clamp(stroke.settings.opacity, 0.08, 0.92);
@@ -3188,6 +3346,7 @@ export class InfiniteCanvasEngine {
           ctx.drawImage(wTile, 0, 0);
           ctx.restore();
         }
+        releaseCanvasBackingStore(wTile);
         this.activeStrokeDirtyTileKeys.add(lKey);
       }
     }
@@ -3202,6 +3361,18 @@ export class InfiniteCanvasEngine {
   public abortStroke(): void {
     const stroke = this.activeStroke;
     if (!stroke) return;
+    if (stroke.inkBufferTiles) {
+      for (const t of stroke.inkBufferTiles.values()) {
+        releaseCanvasBackingStore(t);
+      }
+      stroke.inkBufferTiles.clear();
+    }
+    if (stroke.watercolorTiles) {
+      for (const t of stroke.watercolorTiles.values()) {
+        releaseCanvasBackingStore(t);
+      }
+      stroke.watercolorTiles.clear();
+    }
     this.rollbackHistoryEntry(stroke.activeHistory);
     this.activeStroke = null;
     this.activeMirrorStrokes = [];
@@ -5858,7 +6029,7 @@ export class InfiniteCanvasEngine {
 
         if (alpha > 0) {
           const lowerTile = this.getOrCreateTile(lowerLayerId, tx, ty);
-          const lCtx = lowerTile.getContext('2d', {willReadFrequently: true});
+          const lCtx = lowerTile.getContext('2d');
           if (lCtx) {
             lCtx.save();
             lCtx.globalAlpha = alpha;
@@ -5869,6 +6040,7 @@ export class InfiniteCanvasEngine {
         }
 
         upperMap.delete(localKey);
+        releaseCanvasBackingStore(upperCanvas);
       }
     }
 
@@ -6131,6 +6303,7 @@ export class InfiniteCanvasEngine {
 
       if (!tile || isCanvasEmpty(tile)) {
         layerMap?.delete(tileLocalKey(tx, ty));
+        releaseCanvasBackingStore(tile);
         toDelete.push(dbKey);
         continue;
       }
