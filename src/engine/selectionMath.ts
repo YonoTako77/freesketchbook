@@ -6,6 +6,11 @@ import {
   screenToWorld,
   worldToScreen,
 } from './cameraMath';
+import {
+  PerspectiveQuad,
+  applyHomography,
+  computeHomography,
+} from './perspectiveWarp';
 
 export interface SelectionRegion {
   shape: SelectionShape;
@@ -21,6 +26,8 @@ export interface SelectionTransform {
   flipX: boolean;
   flipY: boolean;
   rotation: number; // radians
+  /** When non-null, activates 4-corner projective free transform using these world-space corners */
+  perspectiveCorners?: PerspectiveQuad | null;
 }
 
 export type TransformHandleId =
@@ -218,11 +225,56 @@ export function transformWorldPoint(
   };
 }
 
+export function getAffineWorldCorners(
+  sourceBounds: WorldBounds,
+  transform: SelectionTransform
+): PerspectiveQuad {
+  const halfW = Math.max(1, (sourceBounds.maxX - sourceBounds.minX) * 0.5);
+  const halfH = Math.max(1, (sourceBounds.maxY - sourceBounds.minY) * 0.5);
+  const cos = Math.cos(transform.rotation);
+  const sin = Math.sin(transform.rotation);
+  const toWorld = (lx: number, ly: number): Point2D => {
+    const sx = lx * transform.scaleX;
+    const sy = ly * transform.scaleY;
+    return {
+      x: transform.centerX + sx * cos - sy * sin,
+      y: transform.centerY + sx * sin + sy * cos,
+    };
+  };
+  return {
+    nw: toWorld(-halfW, -halfH),
+    ne: toWorld(halfW, -halfH),
+    se: toWorld(halfW, halfH),
+    sw: toWorld(-halfW, halfH),
+  };
+}
+
 export function transformSelectionRegion(
   baseRegion: SelectionRegion,
   originCenter: Point2D,
   transform: SelectionTransform
 ): SelectionRegion {
+  if (transform.perspectiveCorners) {
+    const b = baseRegion.bounds;
+    const src: [Point2D, Point2D, Point2D, Point2D] = [
+      {x: transform.flipX ? b.maxX : b.minX, y: transform.flipY ? b.maxY : b.minY},
+      {x: transform.flipX ? b.minX : b.maxX, y: transform.flipY ? b.maxY : b.minY},
+      {x: transform.flipX ? b.minX : b.maxX, y: transform.flipY ? b.minY : b.maxY},
+      {x: transform.flipX ? b.maxX : b.minX, y: transform.flipY ? b.minY : b.maxY},
+    ];
+    const pc = transform.perspectiveCorners;
+    const H = computeHomography(src, [pc.nw, pc.ne, pc.se, pc.sw]);
+    if (H) {
+      const nextPoints = baseRegion.worldPoints.map((pt) =>
+        applyHomography(H, pt)
+      );
+      return {
+        shape: baseRegion.shape,
+        worldPoints: nextPoints,
+        bounds: getBoundsOfPoints(nextPoints),
+      };
+    }
+  }
   const nextPoints = baseRegion.worldPoints.map((pt) =>
     transformWorldPoint(pt, originCenter, transform)
   );
@@ -264,35 +316,53 @@ export function getTransformBoxScreenGeometry(
   vh: number,
   camera: CameraState
 ): TransformBoxScreenGeometry {
-  const halfW = Math.max(1, (sourceBounds.maxX - sourceBounds.minX) * 0.5);
-  const halfH = Math.max(1, (sourceBounds.maxY - sourceBounds.minY) * 0.5);
+  let nw: Point2D;
+  let ne: Point2D;
+  let se: Point2D;
+  let sw: Point2D;
+  let center: Point2D;
 
-  const localToScreen = (lx: number, ly: number): Point2D => {
-    const sx = lx * transform.scaleX;
-    const sy = ly * transform.scaleY;
-    const cos = Math.cos(transform.rotation);
-    const sin = Math.sin(transform.rotation);
-    const wx = transform.centerX + sx * cos - sy * sin;
-    const wy = transform.centerY + sx * sin + sy * cos;
-    return worldToScreen(wx, wy, vw, vh, camera);
-  };
+  if (transform.perspectiveCorners) {
+    const pc = transform.perspectiveCorners;
+    nw = worldToScreen(pc.nw.x, pc.nw.y, vw, vh, camera);
+    ne = worldToScreen(pc.ne.x, pc.ne.y, vw, vh, camera);
+    se = worldToScreen(pc.se.x, pc.se.y, vw, vh, camera);
+    sw = worldToScreen(pc.sw.x, pc.sw.y, vw, vh, camera);
+    center = {
+      x: (nw.x + ne.x + se.x + sw.x) * 0.25,
+      y: (nw.y + ne.y + se.y + sw.y) * 0.25,
+    };
+  } else {
+    const halfW = Math.max(1, (sourceBounds.maxX - sourceBounds.minX) * 0.5);
+    const halfH = Math.max(1, (sourceBounds.maxY - sourceBounds.minY) * 0.5);
 
-  const nw = localToScreen(-halfW, -halfH);
-  const ne = localToScreen(halfW, -halfH);
-  const se = localToScreen(halfW, halfH);
-  const sw = localToScreen(-halfW, halfH);
+    const localToScreen = (lx: number, ly: number): Point2D => {
+      const sx = lx * transform.scaleX;
+      const sy = ly * transform.scaleY;
+      const cos = Math.cos(transform.rotation);
+      const sin = Math.sin(transform.rotation);
+      const wx = transform.centerX + sx * cos - sy * sin;
+      const wy = transform.centerY + sx * sin + sy * cos;
+      return worldToScreen(wx, wy, vw, vh, camera);
+    };
+
+    nw = localToScreen(-halfW, -halfH);
+    ne = localToScreen(halfW, -halfH);
+    se = localToScreen(halfW, halfH);
+    sw = localToScreen(-halfW, halfH);
+    center = worldToScreen(
+      transform.centerX,
+      transform.centerY,
+      vw,
+      vh,
+      camera
+    );
+  }
 
   const n = {x: (nw.x + ne.x) * 0.5, y: (nw.y + ne.y) * 0.5};
   const e = {x: (ne.x + se.x) * 0.5, y: (ne.y + se.y) * 0.5};
   const s = {x: (se.x + sw.x) * 0.5, y: (se.y + sw.y) * 0.5};
   const w = {x: (sw.x + nw.x) * 0.5, y: (sw.y + nw.y) * 0.5};
-  const center = worldToScreen(
-    transform.centerX,
-    transform.centerY,
-    vw,
-    vh,
-    camera
-  );
 
   // Place rotation knob 30px outward from the top-edge midpoint in screen space
   const upX = n.x - center.x;

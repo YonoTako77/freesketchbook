@@ -13,6 +13,8 @@ import {
   LayerConfig,
   LayerId,
   isLayerEditable,
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
 } from '../types/board';
 import {ClipboardSelectionData} from '../engine/InfiniteCanvasEngine';
 
@@ -68,7 +70,9 @@ export const ClipboardPasteBar: React.FC<ClipboardPasteBarProps> = ({
   const orderedLayers = [...layers].reverse();
   const selectedLayer =
     layers.find((l) => l.id === targetLayerId) ?? layers[0];
-  const selectedEditable = selectedLayer ? isLayerEditable(selectedLayer) : false;
+  const selectedEditable = selectedLayer
+    ? isLayerEditable(selectedLayer, layers)
+    : false;
 
   const sourceLabel =
     clipboard.sourceTitle?.trim() ||
@@ -137,16 +141,18 @@ export const ClipboardPasteBar: React.FC<ClipboardPasteBarProps> = ({
 
           <div className="space-y-1 max-h-[260px] overflow-y-auto pr-0.5">
             {orderedLayers.map((layer) => {
-              const editable = isLayerEditable(layer);
+              const editable = isLayerEditable(layer, layers);
               const isSelected = layer.id === selectedLayer?.id;
               const isCurrent = layer.id === activeLayerId;
-              const statusText = !layer.visible
-                ? '非表示'
-                : layer.locked
-                  ? 'ロック中'
-                  : isCurrent
-                    ? '現在'
-                    : null;
+              const statusText = layer.isFolder
+                ? 'フォルダ'
+                : !isLayerEffectivelyVisible(layer, layers)
+                  ? '非表示'
+                  : isLayerEffectivelyLocked(layer, layers)
+                    ? 'ロック中'
+                    : isCurrent
+                      ? '現在'
+                      : null;
 
               return (
                 <button

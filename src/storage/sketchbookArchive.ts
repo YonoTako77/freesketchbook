@@ -5,6 +5,8 @@ import {
   clampPageDimension,
   generatePageId,
   generateSketchbookId,
+  normalizeMangaBindingDirection,
+  normalizeMangaTomboSettings,
   normalizeSketchbookPage,
 } from '../types/sketchbook';
 import {SketchbookStorageAdapter} from './sketchbookStorage';
@@ -161,12 +163,22 @@ export async function importSketchbookArchive(
     throw new Error('ページが含まれていないブックです');
   }
 
+  const normalizedDefaultTombo = normalizeMangaTomboSettings(
+    manifest.book.defaultTombo
+  );
   const newBook: SketchbookRecord = {
     ...manifest.book,
     id: newBookId,
     title: manifest.book.title?.trim() || '読み込んだスケッチブック',
     pageWidth: clampPageDimension(manifest.book.pageWidth),
     pageHeight: clampPageDimension(manifest.book.pageHeight),
+    bindingDirection: normalizeMangaBindingDirection(
+      manifest.book.bindingDirection
+    ),
+    ...(manifest.book.defaultSpread ? {defaultSpread: true} : {defaultSpread: undefined}),
+    ...(normalizedDefaultTombo
+      ? {defaultTombo: normalizedDefaultTombo}
+      : {defaultTombo: undefined}),
     pageIds: remappedPages.map((p) => p.id),
     lastOpenedPageId: remappedPages[0].id,
     createdAt: now,

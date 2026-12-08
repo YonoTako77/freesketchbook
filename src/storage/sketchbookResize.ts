@@ -2,13 +2,17 @@ import {LayerConfig, LayerId, TileRecord, makeTileDbKey} from '../types/board';
 import {
   MAX_PAGE_DIM,
   MIN_PAGE_DIM,
+  MangaBindingDirection,
+  MangaTomboSettings,
   ResizeAnchor,
   SketchbookRecord,
   SketchbookResizeMode,
   SketchbookSizePresetId,
   clampDpi,
   clampResolutionScale,
+  createDefaultMangaTomboSettings,
   fitDimensionsWithinLimits,
+  normalizeMangaBindingDirection,
 } from '../types/sketchbook';
 import {TILE_SIZE} from '../engine/cameraMath';
 import {SketchbookStorageAdapter} from './sketchbookStorage';
@@ -19,6 +23,9 @@ export interface ResizeSketchbookOptions {
   newDpi: number;
   newResolutionScale: number;
   newSizePreset: SketchbookSizePresetId;
+  bindingDirection?: MangaBindingDirection;
+  defaultSpread?: boolean;
+  defaultTombo?: MangaTomboSettings;
   mode: SketchbookResizeMode;
   anchor: ResizeAnchor;
   onProgress?: (info: {
@@ -193,13 +200,29 @@ export async function resizeSketchbookAllPages(
   const dimensionsChanged = newW !== oldW || newH !== oldH;
   const now = Date.now();
 
-  // Fast path: metadata-only change (DPI / scale / preset without pixel geometry change)
+  const nextBindingDirection =
+    options.bindingDirection !== undefined
+      ? normalizeMangaBindingDirection(options.bindingDirection)
+      : book.bindingDirection;
+  const nextDefaultSpread =
+    options.defaultSpread !== undefined
+      ? Boolean(options.defaultSpread)
+      : book.defaultSpread;
+  const nextDefaultTombo =
+    options.defaultTombo !== undefined
+      ? createDefaultMangaTomboSettings(options.defaultTombo)
+      : book.defaultTombo;
+
+  // Fast path: metadata-only change (DPI / scale / preset / manga defaults without pixel geometry change)
   if (!dimensionsChanged) {
     const updatedBook: SketchbookRecord = {
       ...book,
       dpi: newDpi,
       resolutionScale: newScale,
       sizePreset: options.newSizePreset,
+      ...(nextBindingDirection ? {bindingDirection: nextBindingDirection} : {}),
+      ...(nextDefaultSpread ? {defaultSpread: true} : {defaultSpread: undefined}),
+      ...(nextDefaultTombo ? {defaultTombo: nextDefaultTombo} : {}),
       updatedAt: now,
     };
     await adapter.saveBook(updatedBook);
@@ -210,19 +233,7 @@ export async function resizeSketchbookAllPages(
     };
   }
 
-  const scaleX = newW / oldW;
-  const scaleY = newH / oldH;
-  const uniformScale = Math.sqrt(scaleX * scaleY);
-  const {offsetX, offsetY} = getAnchorOffset(
-    oldW,
-    oldH,
-    newW,
-    newH,
-    options.anchor
-  );
-
-  const dstCols = Math.ceil(newW / TILE_SIZE);
-  const dstRows = Math.ceil(newH / TILE_SIZE);
+  const uniformScale = Math.sqrt((newW / oldW) * (newH / oldH));
 
   // Reusable single 512x512 destination tile scratch canvas (~1MB RAM total)
   const dstTileCanvas = document.createElement('canvas');
@@ -246,6 +257,20 @@ export async function resizeSketchbookAllPages(
 
     const page = await adapter.loadPage(book.id, pageId);
     if (!page) continue;
+
+    const pageOldW = page.isSpread ? Math.min(MAX_PAGE_DIM, oldW * 2) : oldW;
+    const pageNewW = page.isSpread ? Math.min(MAX_PAGE_DIM, newW * 2) : newW;
+    const scaleX = pageNewW / Math.max(1, pageOldW);
+    const scaleY = newH / oldH;
+    const {offsetX, offsetY} = getAnchorOffset(
+      pageOldW,
+      oldH,
+      pageNewW,
+      newH,
+      options.anchor
+    );
+    const dstCols = Math.ceil(pageNewW / TILE_SIZE);
+    const dstRows = Math.ceil(newH / TILE_SIZE);
 
     const existingTiles = await adapter.loadPageTiles(book.id, pageId);
     const oldKeys = new Set(existingTiles.map((t) => t.key));
@@ -292,7 +317,7 @@ export async function resizeSketchbookAllPages(
             const dstX0 = dstTx * TILE_SIZE;
             const dstX1 = dstX0 + TILE_SIZE;
             const clipX0 = Math.max(0, -dstX0);
-            const clipX1 = Math.min(TILE_SIZE, newW - dstX0);
+            const clipX1 = Math.min(TILE_SIZE, pageNewW - dstX0);
             if (clipX1 <= clipX0) continue;
 
             // Compute overlapping source tile range
@@ -407,7 +432,7 @@ export async function resizeSketchbookAllPages(
       : undefined;
 
     const thumbUrl = await renderThumbnailFromTiles(
-      newW,
+      pageNewW,
       newH,
       page.backgroundColor,
       page.layers,
@@ -447,6 +472,9 @@ export async function resizeSketchbookAllPages(
     sizePreset: options.newSizePreset,
     dpi: newDpi,
     resolutionScale: newScale,
+    ...(nextBindingDirection ? {bindingDirection: nextBindingDirection} : {}),
+    ...(nextDefaultSpread ? {defaultSpread: true} : {defaultSpread: undefined}),
+    ...(nextDefaultTombo ? {defaultTombo: nextDefaultTombo} : {}),
     defaultGrid: nextDefaultGrid,
     coverThumbnailUrl,
     updatedAt: now,

@@ -91,6 +91,7 @@ export default defineConfig(({command}) => {
         },
         workbox: {
           cacheId: 'shirobook-pwa',
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,

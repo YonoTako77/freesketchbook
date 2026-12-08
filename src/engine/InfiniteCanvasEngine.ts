@@ -7,14 +7,17 @@ import {
   ExportFormat,
   EyedropperSource,
   GlobalPressureSettings,
+  LayerBlendMode,
   LayerConfig,
   LayerId,
   TileRecord,
   ToolType,
+  collectLayerSubtreeRange,
+  isLayerEffectivelyVisible,
   makeTileDbKey,
   normalizeHistoryLimit,
 } from '../types/board';
-import {PageBounds} from '../types/sketchbook';
+import {MangaTomboSettings, PageBounds} from '../types/sketchbook';
 import {
   GradientRegionReference,
   GradientScope,
@@ -24,6 +27,14 @@ import {
   sortGradientStops,
 } from '../types/gradient';
 import {injectPngDpi} from './pngDpi';
+import {drawMangaTombo, renderTomboLayerCanvas} from './mangaEngine';
+import {PsdExtraTopLayer, exportPageToPsdBlob} from './psdCodec';
+
+export interface TomboOverlayConfig {
+  tombo: MangaTomboSettings;
+  dpi: number;
+  isSpread: boolean;
+}
 
 export interface CanvasTileStorageBridge {
   loadTiles: (scopeId: string) => Promise<TileRecord[]>;
@@ -53,6 +64,10 @@ import {
   transformSelectionRegion,
 } from './selectionMath';
 import {
+  drawPerspectiveQuadPreview,
+  renderPerspectiveQuadToCanvas,
+} from './perspectiveWarp';
+import {
   SymmetryTransform,
   applySymmetryToPoint,
   applySymmetryToTilt,
@@ -73,8 +88,10 @@ import {
   computePencilDabSample,
 } from './pencilEngine';
 import {
+  AirbrushCoverageTile,
   AirbrushDabSample,
   AirbrushRenderer,
+  accumulateAirbrushDabsIntoTile,
   applyPremultipliedGaussianBlurPatch,
   computeAirbrushBlurStepDist,
   computeAirbrushDabAlpha,
@@ -91,6 +108,13 @@ import {
   StampDabSample,
   computeStampDabsForStep,
 } from './customBrushEngine';
+import {
+  LayerAdjustmentSpec,
+  accumulateLuminanceHistogram,
+  applyPointAdjustmentToRgba,
+  applyPremultipliedSeparableGaussianBlur,
+  normalizeHistogramBins,
+} from './layerAdjustmentEngine';
 
 export interface LayerStructureSnapshot {
   layers: LayerConfig[];
@@ -144,8 +168,36 @@ interface OilBristle {
   phase: number; // slow organic sway phase
 }
 
+interface OilStepRecord {
+  prevCX: number;
+  prevCY: number;
+  cx: number;
+  cy: number;
+  avgR: number;
+  avgG: number;
+  avgB: number;
+  bodyAlpha: number;
+  bodyWidth: number;
+  drawSheen: boolean;
+  hiDx: number;
+  hiDy: number;
+  prevX: Float64Array;
+  prevY: Float64Array;
+  nextX: Float64Array;
+  nextY: Float64Array;
+  rCol: Uint8Array;
+  gCol: Uint8Array;
+  bCol: Uint8Array;
+  alpha: Float32Array;
+  strandW: Float32Array;
+  ridgeW: Float32Array;
+  shadowAlpha: Float32Array;
+  litAlpha: Float32Array;
+}
+
 interface OilStrokeState {
   bristles: OilBristle[];
+  baseRgb: {r: number; g: number; b: number};
   angle: number;
   angleInitialized: boolean;
   prevCenterX: number;
@@ -153,6 +205,20 @@ interface OilStrokeState {
   prevRadius: number;
   distSinceSample: number;
   totalDist: number;
+  // Reusable scratch buffers to eliminate per-step allocations & GC spikes
+  scratchNextX: Float64Array;
+  scratchNextY: Float64Array;
+  scratchTmpR: Float32Array;
+  scratchTmpG: Float32Array;
+  scratchTmpB: Float32Array;
+  // Pooled segment batch for single-pass drawAcrossTiles + polyline coalescing
+  stepPool: OilStepRecord[];
+  batchCount: number;
+  batchHasSheen: boolean;
+  batchMinX: number;
+  batchMinY: number;
+  batchMaxX: number;
+  batchMaxY: number;
 }
 
 interface ActiveStrokeState {
@@ -184,8 +250,11 @@ interface ActiveStrokeState {
   hasMoved: boolean;
   airbrushDabCount: number;
   oilState: OilStrokeState | null;
+  oilSampleCache: Map<string, Uint8ClampedArray | null> | null;
   watercolorTiles: Map<string, HTMLCanvasElement> | null;
   inkBufferTiles: Map<string, HTMLCanvasElement> | null;
+  airbrushCoverageTiles: Map<string, AirbrushCoverageTile> | null;
+  airbrushPreviewTiles: Map<string, HTMLCanvasElement> | null;
   customStamp: {
     brushId: string;
     isEraser: boolean;
@@ -268,6 +337,27 @@ function tileLocalKey(tx: number, ty: number): string {
 
 function historyTileKey(layerId: LayerId, tx: number, ty: number): string {
   return `${layerId}|${tx}|${ty}`;
+}
+
+function layerBlendModeToCompositeOp(
+  mode?: LayerBlendMode
+): GlobalCompositeOperation {
+  switch (mode) {
+    case 'multiply':
+      return 'multiply';
+    case 'screen':
+      return 'screen';
+    case 'overlay':
+      return 'overlay';
+    case 'plus':
+      return 'lighter';
+    case 'darken':
+      return 'darken';
+    case 'lighten':
+      return 'lighten';
+    default:
+      return 'source-over';
+  }
 }
 
 function parseTileLocalKey(key: string): {tx: number; ty: number} {
@@ -462,12 +552,36 @@ export class InfiniteCanvasEngine {
     regionGridBounds: WorldBounds | null;
   } | null = null;
   private gradientMaskScratchCanvas: HTMLCanvasElement | null = null;
+  private layerAdjustmentSession: {
+    targets: Map<
+      LayerId,
+      {
+        originalTiles: Map<string, HTMLCanvasElement>;
+        previewTiles: Map<string, HTMLCanvasElement>;
+        minTx: number;
+        maxTx: number;
+        minTy: number;
+        maxTy: number;
+      }
+    >;
+    compareOriginal: boolean;
+    hasSelectionClip: boolean;
+  } | null = null;
+  private layerMovePreview: {
+    layerIds: Set<LayerId>;
+    dx: number;
+    dy: number;
+  } | null = null;
   private pencilRenderer: PencilGraphiteRenderer;
   private airbrushRenderer: AirbrushRenderer;
   private stampRenderer: CustomStampRenderer;
   private blurPatchCanvas: HTMLCanvasElement | null = null;
   private stitchCanvas: HTMLCanvasElement | null = null;
   private strokeCompositeCache: StrokeCompositeCache | null = null;
+  /** Reusable offscreen scratch canvases for viewport recursive folder/clip compositing */
+  private compositeScratchPool: HTMLCanvasElement[] = [];
+  /** Current set of alpha-locked raster layer IDs synced from React layer state */
+  private alphaLockedLayerIds = new Set<LayerId>();
   /** Local tile keys (`tx,ty`) modified on the active layer since last incremental activeLayerCache sync */
   private activeStrokeDirtyTileKeys = new Set<string>();
   /** Set while endStroke flushes final Bezier tails so drawAcrossTiles keeps the active cache incremental */
@@ -482,16 +596,19 @@ export class InfiniteCanvasEngine {
   private tileStorageBridge: CanvasTileStorageBridge | null = null;
   private onHistoryChange?: () => void;
   private onDirtyChange?: () => void;
+  private onCanvasCommit?: () => void;
 
   constructor(callbacks?: {
     onHistoryChange?: () => void;
     onDirtyChange?: () => void;
+    onCanvasCommit?: () => void;
     historyLimit?: number;
     pageBounds?: PageBounds | null;
     tileStorageBridge?: CanvasTileStorageBridge | null;
   }) {
     this.onHistoryChange = callbacks?.onHistoryChange;
     this.onDirtyChange = callbacks?.onDirtyChange;
+    this.onCanvasCommit = callbacks?.onCanvasCommit;
     if (callbacks?.historyLimit !== undefined) {
       this.historyLimit = normalizeHistoryLimit(callbacks.historyLimit);
     }
@@ -534,6 +651,15 @@ export class InfiniteCanvasEngine {
     this.stampRenderer.invalidateBrushCache(brushId);
   }
 
+  public syncLayerMetadata(layers: readonly LayerConfig[]): void {
+    this.alphaLockedLayerIds.clear();
+    for (const layer of layers) {
+      if (!layer.isFolder && layer.alphaLock) {
+        this.alphaLockedLayerIds.add(layer.id);
+      }
+    }
+  }
+
   public invalidateCompositeCache(): void {
     this.strokeCompositeCache = null;
     this.activeStrokeDirtyTileKeys.clear();
@@ -548,6 +674,10 @@ export class InfiniteCanvasEngine {
       tileMap.clear();
     }
     this.layerTiles.clear();
+    for (const sc of this.compositeScratchPool) {
+      releaseCanvasBackingStore(sc);
+    }
+    this.compositeScratchPool = [];
     this.invalidateCompositeCache();
   }
 
@@ -680,6 +810,7 @@ export class InfiniteCanvasEngine {
     this.selectionMask = null;
     this.floatingTransform = null;
     this.activeGradientSession = null;
+    this.cancelLayerAdjustmentSession();
     this.onHistoryChange?.();
 
     const records = this.tileStorageBridge
@@ -751,6 +882,7 @@ export class InfiniteCanvasEngine {
     this.releaseHistoryStack(this.redoStack);
     this.enforceHistoryCanvasBudget();
     this.onHistoryChange?.();
+    this.onCanvasCommit?.();
     if (entry.tiles.size > 0) {
       this.schedulePersist();
     }
@@ -794,15 +926,107 @@ export class InfiniteCanvasEngine {
     this.finalizeHistoryEntry(entry);
   }
 
-  public deleteLayerWithHistory(
+  /**
+   * Stamps a world-space canvas (at 0,0) onto `layerId` AND records both pixel
+   * tile changes and layer-tree structure changes as ONE atomic Undo step.
+   */
+  public stampCanvasWithLayerStructureChange(
     layerId: LayerId,
+    sourceCanvas: HTMLCanvasElement,
     before: LayerStructureSnapshot,
     after: LayerStructureSnapshot
   ): void {
     if (this.activeStroke) {
       this.endStroke();
     }
-    if (this.activeGradientSession?.layerId === layerId) {
+    const entry: HistoryEntry = {
+      tiles: new Map(),
+      layerState: {
+        before: cloneLayerStructureSnapshot(before),
+        after: cloneLayerStructureSnapshot(after),
+      },
+    };
+    const w = sourceCanvas.width;
+    const h = sourceCanvas.height;
+    if (w > 0 && h > 0) {
+      const tileRange = getTileRangeForBounds(
+        {minX: 0, minY: 0, maxX: w, maxY: h},
+        0
+      );
+      const layerMap = this.ensureLayerMap(layerId);
+      const probe = document.createElement('canvas');
+      probe.width = TILE_SIZE;
+      probe.height = TILE_SIZE;
+      const pCtx = probe.getContext('2d', {willReadFrequently: true});
+      try {
+        for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+          for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+            const sx = tx * TILE_SIZE;
+            const sy = ty * TILE_SIZE;
+            const sw = Math.min(TILE_SIZE, w - sx);
+            const sh = Math.min(TILE_SIZE, h - sy);
+            if (sw <= 0 || sh <= 0) continue;
+
+            if (pCtx) {
+              pCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+              pCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+              const imgData = pCtx.getImageData(0, 0, sw, sh).data;
+              let nonEmpty = false;
+              for (let i = 3; i < imgData.length; i += 4) {
+                if (imgData[i] !== 0) {
+                  nonEmpty = true;
+                  break;
+                }
+              }
+              if (!nonEmpty) continue;
+            }
+
+            this.snapshotTileForHistory(entry, layerId, tx, ty);
+            const lKey = tileLocalKey(tx, ty);
+            let tile = layerMap.get(lKey);
+            if (!tile) {
+              tile = createTileCanvas();
+              layerMap.set(lKey, tile);
+            }
+            const tCtx = tile.getContext('2d');
+            if (tCtx) {
+              tCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+            }
+          }
+        }
+      } finally {
+        releaseCanvasBackingStore(probe);
+      }
+    }
+    this.invalidateCompositeCache();
+    this.finalizeHistoryEntry(entry);
+  }
+
+  public deleteLayerWithHistory(
+    layerId: LayerId,
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
+  ): void {
+    this.deleteLayersWithHistory([layerId], before, after);
+  }
+
+  /**
+   * Deletes tiles belonging to one or more layers (e.g. a folder and all its descendants)
+   * and records both tile & layer structure diffs as a single atomic Undo entry.
+   */
+  public deleteLayersWithHistory(
+    layerIds: readonly LayerId[],
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
+  ): void {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+    const idSet = new Set<LayerId>(layerIds);
+    if (
+      this.activeGradientSession &&
+      idSet.has(this.activeGradientSession.layerId)
+    ) {
       this.activeGradientSession = null;
     }
 
@@ -814,17 +1038,20 @@ export class InfiniteCanvasEngine {
       },
     };
 
-    const layerMap = this.layerTiles.get(layerId);
-    if (layerMap && layerMap.size > 0) {
-      for (const key of Array.from(layerMap.keys())) {
-        const {tx, ty} = parseTileLocalKey(key);
-        this.snapshotTileForHistory(entry, layerId, tx, ty);
-        const removed = layerMap.get(key);
-        layerMap.delete(key);
-        releaseCanvasBackingStore(removed);
+    for (const layerId of idSet) {
+      const layerMap = this.layerTiles.get(layerId);
+      if (layerMap && layerMap.size > 0) {
+        for (const key of Array.from(layerMap.keys())) {
+          const {tx, ty} = parseTileLocalKey(key);
+          this.snapshotTileForHistory(entry, layerId, tx, ty);
+          const removed = layerMap.get(key);
+          layerMap.delete(key);
+          releaseCanvasBackingStore(removed);
+        }
       }
+      this.layerTiles.delete(layerId);
     }
-    this.layerTiles.delete(layerId);
+
     this.invalidateCompositeCache();
     this.finalizeHistoryEntry(entry);
   }
@@ -858,6 +1085,7 @@ export class InfiniteCanvasEngine {
     this.trimHistoryStackToLimit(this.redoStack, this.historyLimit);
     this.enforceHistoryCanvasBudget();
     this.onHistoryChange?.();
+    this.onCanvasCommit?.();
     if (!options?.deferPersist && entry.tiles.size > 0) {
       this.schedulePersist();
     }
@@ -898,6 +1126,7 @@ export class InfiniteCanvasEngine {
     this.trimHistoryStackToLimit(this.undoStack, this.historyLimit);
     this.enforceHistoryCanvasBudget();
     this.onHistoryChange?.();
+    this.onCanvasCommit?.();
     if (!options?.deferPersist && entry.tiles.size > 0) {
       this.schedulePersist();
     }
@@ -910,22 +1139,375 @@ export class InfiniteCanvasEngine {
   }
 
   public clearLayer(layerId: LayerId): void {
+    this.clearLayersWithHistory([layerId]);
+  }
+
+  /**
+   * Clears all pixels across one or more raster layers as a single atomic Undo step.
+   */
+  public clearLayersWithHistory(layerIds: readonly LayerId[]): boolean {
     if (this.activeStroke) {
       this.endStroke();
     }
-    const layerMap = this.layerTiles.get(layerId);
-    if (!layerMap || layerMap.size === 0) return;
-
+    const uniqueIds = Array.from(new Set(layerIds));
     const entry: HistoryEntry = {tiles: new Map()};
-    for (const key of Array.from(layerMap.keys())) {
-      const {tx, ty} = parseTileLocalKey(key);
-      this.snapshotTileForHistory(entry, layerId, tx, ty);
-      const removed = layerMap.get(key);
-      layerMap.delete(key);
-      releaseCanvasBackingStore(removed);
+    let clearedAny = false;
+
+    for (const layerId of uniqueIds) {
+      const layerMap = this.layerTiles.get(layerId);
+      if (!layerMap || layerMap.size === 0) continue;
+      for (const key of Array.from(layerMap.keys())) {
+        const {tx, ty} = parseTileLocalKey(key);
+        this.snapshotTileForHistory(entry, layerId, tx, ty);
+        const removed = layerMap.get(key);
+        layerMap.delete(key);
+        releaseCanvasBackingStore(removed);
+        clearedAny = true;
+      }
     }
+
+    if (!clearedAny) return false;
     this.finalizeHistoryEntry(entry);
     this.invalidateCompositeCache();
+    return true;
+  }
+
+  /**
+   * Sets a transient 60fps offset preview for one or more raster layers during
+   * interactive layer dragging without mutating tile pixels.
+   */
+  public setLayerMovePreview(
+    layerIds: readonly LayerId[],
+    dx: number,
+    dy: number
+  ): void {
+    if (layerIds.length === 0) {
+      this.layerMovePreview = null;
+      return;
+    }
+    this.layerMovePreview = {
+      layerIds: new Set(layerIds),
+      dx,
+      dy,
+    };
+  }
+
+  public clearLayerMovePreview(): void {
+    this.layerMovePreview = null;
+  }
+
+  /**
+   * Losslessly translates all pixels on one or more raster layers by exact integer
+   * (Math.round(dx), Math.round(dy)) world pixels as a single atomic Undo step.
+   */
+  public translateLayersWithHistory(
+    layerIds: readonly LayerId[],
+    dx: number,
+    dy: number
+  ): boolean {
+    const ix = Math.round(dx);
+    const iy = Math.round(dy);
+    if (ix === 0 && iy === 0) return false;
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+
+    const uniqueIds = Array.from(new Set(layerIds));
+    const entry: HistoryEntry = {tiles: new Map()};
+    let movedAny = false;
+
+    for (const layerId of uniqueIds) {
+      const layerMap = this.layerTiles.get(layerId);
+      if (!layerMap || layerMap.size === 0) continue;
+
+      const sourceEntries: Array<{
+        tx: number;
+        ty: number;
+        canvas: HTMLCanvasElement;
+      }> = [];
+      for (const [key, tile] of layerMap.entries()) {
+        if (isCanvasEmpty(tile)) continue;
+        const {tx, ty} = parseTileLocalKey(key);
+        this.snapshotTileForHistory(entry, layerId, tx, ty);
+        sourceEntries.push({tx, ty, canvas: tile});
+      }
+      if (sourceEntries.length === 0) continue;
+
+      const nextMap = new Map<string, HTMLCanvasElement>();
+      const getNextTile = (dtx: number, dty: number): HTMLCanvasElement => {
+        const dKey = tileLocalKey(dtx, dty);
+        let tile = nextMap.get(dKey);
+        if (!tile) {
+          tile = createTileCanvas();
+          nextMap.set(dKey, tile);
+        }
+        return tile;
+      };
+
+      for (const src of sourceEntries) {
+        const dstWorldX0 = src.tx * TILE_SIZE + ix;
+        const dstWorldY0 = src.ty * TILE_SIZE + iy;
+        const dstWorldX1 = dstWorldX0 + TILE_SIZE;
+        const dstWorldY1 = dstWorldY0 + TILE_SIZE;
+
+        const minDtx = Math.floor(dstWorldX0 / TILE_SIZE);
+        const maxDtx = Math.floor((dstWorldX1 - 1) / TILE_SIZE);
+        const minDty = Math.floor(dstWorldY0 / TILE_SIZE);
+        const maxDty = Math.floor((dstWorldY1 - 1) / TILE_SIZE);
+
+        for (let dty = minDty; dty <= maxDty; dty++) {
+          for (let dtx = minDtx; dtx <= maxDtx; dtx++) {
+            const tileWorldX0 = dtx * TILE_SIZE;
+            const tileWorldY0 = dty * TILE_SIZE;
+            const overlapX0 = Math.max(dstWorldX0, tileWorldX0);
+            const overlapY0 = Math.max(dstWorldY0, tileWorldY0);
+            const overlapX1 = Math.min(dstWorldX1, tileWorldX0 + TILE_SIZE);
+            const overlapY1 = Math.min(dstWorldY1, tileWorldY0 + TILE_SIZE);
+            const w = overlapX1 - overlapX0;
+            const h = overlapY1 - overlapY0;
+            if (w <= 0 || h <= 0) continue;
+
+            const destTile = getNextTile(dtx, dty);
+            const dCtx = destTile.getContext('2d');
+            if (!dCtx) continue;
+            dCtx.imageSmoothingEnabled = false;
+            dCtx.drawImage(
+              src.canvas,
+              overlapX0 - dstWorldX0,
+              overlapY0 - dstWorldY0,
+              w,
+              h,
+              overlapX0 - tileWorldX0,
+              overlapY0 - tileWorldY0,
+              w,
+              h
+            );
+          }
+        }
+      }
+
+      // Snapshot all destination tile keys before swapping so Undo restores cleanly
+      for (const dKey of nextMap.keys()) {
+        const {tx: dtx, ty: dty} = parseTileLocalKey(dKey);
+        this.snapshotTileForHistory(entry, layerId, dtx, dty);
+      }
+
+      // Release old canvases and commit non-empty destination tiles
+      for (const oldTile of layerMap.values()) {
+        releaseCanvasBackingStore(oldTile);
+      }
+      layerMap.clear();
+      for (const [dKey, tile] of nextMap.entries()) {
+        if (isCanvasEmpty(tile)) {
+          releaseCanvasBackingStore(tile);
+          continue;
+        }
+        layerMap.set(dKey, tile);
+      }
+      movedAny = true;
+    }
+
+    if (!movedAny) return false;
+    this.finalizeHistoryEntry(entry);
+    this.invalidateCompositeCache();
+    return true;
+  }
+
+  /**
+   * Losslessly flips pixel data horizontally around `canvasWidth` (world x -> canvasWidth - 1 - x)
+   * across one or more raster layers as a single atomic Undo step.
+   */
+  public flipLayersHorizontalWithHistory(
+    layerIds: readonly LayerId[],
+    canvasWidth: number
+  ): boolean {
+    const widthInt = Math.max(1, Math.round(canvasWidth));
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+
+    const uniqueIds = Array.from(new Set(layerIds));
+    const entry: HistoryEntry = {tiles: new Map()};
+    let flippedAny = false;
+
+    const flipScratch = createTileCanvas();
+    const flipCtx = flipScratch.getContext('2d');
+    if (!flipCtx) return false;
+
+    for (const layerId of uniqueIds) {
+      const layerMap = this.layerTiles.get(layerId);
+      if (!layerMap || layerMap.size === 0) continue;
+
+      const sourceEntries: Array<{
+        tx: number;
+        ty: number;
+        canvas: HTMLCanvasElement;
+      }> = [];
+      for (const [key, tile] of layerMap.entries()) {
+        if (isCanvasEmpty(tile)) continue;
+        const {tx, ty} = parseTileLocalKey(key);
+        this.snapshotTileForHistory(entry, layerId, tx, ty);
+        sourceEntries.push({tx, ty, canvas: tile});
+      }
+      if (sourceEntries.length === 0) continue;
+
+      const nextMap = new Map<string, HTMLCanvasElement>();
+      const getNextTile = (dtx: number, dty: number): HTMLCanvasElement => {
+        const dKey = tileLocalKey(dtx, dty);
+        let tile = nextMap.get(dKey);
+        if (!tile) {
+          tile = createTileCanvas();
+          nextMap.set(dKey, tile);
+        }
+        return tile;
+      };
+
+      for (const src of sourceEntries) {
+        flipCtx.setTransform(1, 0, 0, 1, 0, 0);
+        flipCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+        flipCtx.save();
+        flipCtx.translate(TILE_SIZE, 0);
+        flipCtx.scale(-1, 1);
+        flipCtx.imageSmoothingEnabled = false;
+        flipCtx.drawImage(src.canvas, 0, 0);
+        flipCtx.restore();
+
+        // Source tile x range [tx*TILE_SIZE, (tx+1)*TILE_SIZE) mirrors to [widthInt - (tx+1)*TILE_SIZE, widthInt - tx*TILE_SIZE)
+        const dstWorldX0 = widthInt - (src.tx + 1) * TILE_SIZE;
+        const dstWorldX1 = dstWorldX0 + TILE_SIZE;
+        const minDtx = Math.floor(dstWorldX0 / TILE_SIZE);
+        const maxDtx = Math.floor((dstWorldX1 - 1) / TILE_SIZE);
+        const dty = src.ty;
+
+        for (let dtx = minDtx; dtx <= maxDtx; dtx++) {
+          const tileWorldX0 = dtx * TILE_SIZE;
+          const overlapX0 = Math.max(dstWorldX0, tileWorldX0);
+          const overlapX1 = Math.min(dstWorldX1, tileWorldX0 + TILE_SIZE);
+          const w = overlapX1 - overlapX0;
+          if (w <= 0) continue;
+
+          const destTile = getNextTile(dtx, dty);
+          const dCtx = destTile.getContext('2d');
+          if (!dCtx) continue;
+          dCtx.imageSmoothingEnabled = false;
+          dCtx.drawImage(
+            flipScratch,
+            overlapX0 - dstWorldX0,
+            0,
+            w,
+            TILE_SIZE,
+            overlapX0 - tileWorldX0,
+            0,
+            w,
+            TILE_SIZE
+          );
+        }
+      }
+
+      for (const dKey of nextMap.keys()) {
+        const {tx: dtx, ty: dty} = parseTileLocalKey(dKey);
+        this.snapshotTileForHistory(entry, layerId, dtx, dty);
+      }
+
+      for (const oldTile of layerMap.values()) {
+        releaseCanvasBackingStore(oldTile);
+      }
+      layerMap.clear();
+      for (const [dKey, tile] of nextMap.entries()) {
+        if (isCanvasEmpty(tile)) {
+          releaseCanvasBackingStore(tile);
+          continue;
+        }
+        layerMap.set(dKey, tile);
+      }
+      flippedAny = true;
+    }
+
+    releaseCanvasBackingStore(flipScratch);
+
+    if (!flippedAny) return false;
+    this.finalizeHistoryEntry(entry);
+    this.invalidateCompositeCache();
+    return true;
+  }
+
+  /**
+   * Samples alpha (0..255) at an exact integer world coordinate on a single raster layer.
+   */
+  private sampleLayerAlphaAtPixel(
+    layerId: LayerId,
+    px: number,
+    py: number
+  ): number {
+    const layerMap = this.layerTiles.get(layerId);
+    if (!layerMap || layerMap.size === 0) return 0;
+    const tx = Math.floor(px / TILE_SIZE);
+    const ty = Math.floor(py / TILE_SIZE);
+    const tile = layerMap.get(tileLocalKey(tx, ty));
+    if (!tile) return 0;
+    const lx = px - tx * TILE_SIZE;
+    const ly = py - ty * TILE_SIZE;
+    if (lx < 0 || lx >= TILE_SIZE || ly < 0 || ly >= TILE_SIZE) return 0;
+    const ctx = tile.getContext('2d', {willReadFrequently: true});
+    if (!ctx) return 0;
+    return ctx.getImageData(lx, ly, 1, 1).data[3] ?? 0;
+  }
+
+  /**
+   * Scans effectively visible raster layers from top to bottom at world coordinate (wx, wy).
+   * Performs an exact pixel hit-test first, then falls back to concentric radii 1..fallbackRadius
+   * (default 4px) so thin lineart is reliably picked on touch and mouse taps.
+   */
+  public pickTopVisibleLayerAtWorld(
+    wx: number,
+    wy: number,
+    layers: readonly LayerConfig[],
+    fallbackRadius = 4
+  ): LayerId | null {
+    const px = Math.floor(wx);
+    const py = Math.floor(wy);
+    const visibleRasterLayers: LayerConfig[] = [];
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const layer = layers[i];
+      if (layer.isFolder) continue;
+      if (!isLayerEffectivelyVisible(layer, layers)) continue;
+      const tileMap = this.layerTiles.get(layer.id);
+      if (!tileMap || tileMap.size === 0) continue;
+      visibleRasterLayers.push(layer);
+    }
+    if (visibleRasterLayers.length === 0) return null;
+
+    const ALPHA_THRESHOLD = 8;
+
+    // 1) Exact pixel check (topmost visible layer wins)
+    for (const layer of visibleRasterLayers) {
+      if (this.sampleLayerAlphaAtPixel(layer.id, px, py) > ALPHA_THRESHOLD) {
+        return layer.id;
+      }
+    }
+
+    // 2) Thin-lineart nearby fallback (concentric square rings r = 1..fallbackRadius)
+    const maxR = Math.max(0, Math.min(8, Math.round(fallbackRadius)));
+    for (let r = 1; r <= maxR; r++) {
+      for (const layer of visibleRasterLayers) {
+        let hit = false;
+        for (let dy = -r; dy <= r && !hit; dy++) {
+          for (let dx = -r; dx <= r; dx++) {
+            if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+            if (
+              this.sampleLayerAlphaAtPixel(layer.id, px + dx, py + dy) >
+              ALPHA_THRESHOLD
+            ) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (hit) return layer.id;
+      }
+    }
+
+    return null;
   }
 
   public hasLayerPixels(layerId: LayerId): boolean {
@@ -1024,105 +1606,109 @@ export class InfiniteCanvasEngine {
   }
 
   /**
-   * Batched per-tile bounding-box readback via the shared CPU readback scratch canvas
-   * so multi-bristle oil sampling executes at most 1 getImageData per touched tile
-   * without demoting GPU layer tiles to software rendering.
+   * Returns a cached per-stroke CPU pixel snapshot (Uint8ClampedArray) for a single tile.
+   * Reads from the pre-stroke history snapshot (or live tile on first touch) AT MOST ONCE
+   * per touched tile per stroke, eliminating repeated GPU→CPU pipeline stalls during oil painting.
    */
-  private sampleLayerPixelsBatch(
+  private getOilTilePixelData(
     layerId: LayerId,
-    points: Point2D[]
-  ): Array<{r: number; g: number; b: number; a: number} | null> {
-    const results: Array<{r: number; g: number; b: number; a: number} | null> =
-      new Array(points.length).fill(null);
-    const layerMap = this.layerTiles.get(layerId);
-    if (!layerMap || layerMap.size === 0 || points.length === 0) {
-      return results;
+    sampleCache: Map<string, Uint8ClampedArray | null>,
+    historyEntry: HistoryEntry,
+    tx: number,
+    ty: number
+  ): Uint8ClampedArray | null {
+    const lKey = tileLocalKey(tx, ty);
+    if (sampleCache.has(lKey)) {
+      return sampleCache.get(lKey) ?? null;
     }
 
-    const tileGroups = new Map<
-      string,
-      Array<{index: number; lx: number; ly: number}>
-    >();
+    let sourceTile: HTMLCanvasElement | null = null;
+    const hKey = historyTileKey(layerId, tx, ty);
+    const histSnap = historyEntry.tiles.get(hKey);
+    if (histSnap) {
+      sourceTile = histSnap.before;
+    } else {
+      sourceTile = this.layerTiles.get(layerId)?.get(lKey) ?? null;
+    }
 
-    for (let i = 0; i < points.length; i++) {
-      const p = points[i];
-      const tx = Math.floor(p.x / TILE_SIZE);
-      const ty = Math.floor(p.y / TILE_SIZE);
-      const key = tileLocalKey(tx, ty);
-      if (!layerMap.has(key)) continue;
-
-      const lx = clamp(Math.floor(p.x - tx * TILE_SIZE), 0, TILE_SIZE - 1);
-      const ly = clamp(Math.floor(p.y - ty * TILE_SIZE), 0, TILE_SIZE - 1);
-      let group = tileGroups.get(key);
-      if (!group) {
-        group = [];
-        tileGroups.set(key, group);
-      }
-      group.push({index: i, lx, ly});
+    if (!sourceTile) {
+      sampleCache.set(lKey, null);
+      return null;
     }
 
     const rCtx = getSharedTileReadbackCtx();
-    if (!rCtx) return results;
+    if (!rCtx) {
+      sampleCache.set(lKey, null);
+      return null;
+    }
 
-    for (const [key, group] of tileGroups.entries()) {
-      const tile = layerMap.get(key);
-      if (!tile) continue;
-
-      let minX = TILE_SIZE;
-      let minY = TILE_SIZE;
-      let maxX = 0;
-      let maxY = 0;
-      for (const item of group) {
-        if (item.lx < minX) minX = item.lx;
-        if (item.ly < minY) minY = item.ly;
-        if (item.lx > maxX) maxX = item.lx;
-        if (item.ly > maxY) maxY = item.ly;
-      }
-
-      const w = maxX - minX + 1;
-      const h = maxY - minY + 1;
-      rCtx.setTransform(1, 0, 0, 1, 0, 0);
-      rCtx.globalAlpha = 1;
-      rCtx.globalCompositeOperation = 'source-over';
-      rCtx.clearRect(0, 0, w, h);
-      rCtx.drawImage(tile, minX, minY, w, h, 0, 0, w, h);
-      const data = rCtx.getImageData(0, 0, w, h).data;
-
-      for (const item of group) {
-        const off = ((item.ly - minY) * w + (item.lx - minX)) * 4;
-        results[item.index] = {
-          r: data[off],
-          g: data[off + 1],
-          b: data[off + 2],
-          a: data[off + 3],
-        };
+    // Cap per-stroke CPU pixel cache to 24 tiles (~24 MB max) via FIFO eviction
+    if (sampleCache.size >= 24) {
+      const oldestKey = sampleCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        sampleCache.delete(oldestKey);
       }
     }
 
-    return results;
+    rCtx.setTransform(1, 0, 0, 1, 0, 0);
+    rCtx.globalAlpha = 1;
+    rCtx.globalCompositeOperation = 'source-over';
+    rCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+    rCtx.drawImage(sourceTile, 0, 0);
+    const data = rCtx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
+    sampleCache.set(lKey, data);
+    return data;
+  }
+
+  private createOilStepRecord(count: number): OilStepRecord {
+    return {
+      prevCX: 0,
+      prevCY: 0,
+      cx: 0,
+      cy: 0,
+      avgR: 0,
+      avgG: 0,
+      avgB: 0,
+      bodyAlpha: 0,
+      bodyWidth: 1,
+      drawSheen: false,
+      hiDx: 0,
+      hiDy: 0,
+      prevX: new Float64Array(count),
+      prevY: new Float64Array(count),
+      nextX: new Float64Array(count),
+      nextY: new Float64Array(count),
+      rCol: new Uint8Array(count),
+      gCol: new Uint8Array(count),
+      bCol: new Uint8Array(count),
+      alpha: new Float32Array(count),
+      strandW: new Float32Array(count),
+      ridgeW: new Float32Array(count),
+      shadowAlpha: new Float32Array(count),
+      litAlpha: new Float32Array(count),
+    };
   }
 
   private createOilStrokeState(
     layerId: LayerId,
     settings: BrushSettings,
     worldPos: Point2D,
-    initialRadius: number
+    initialRadius: number,
+    sampleCache: Map<string, Uint8ClampedArray | null> | null,
+    historyEntry: HistoryEntry
   ): OilStrokeState {
-    const count = clamp(Math.round(initialRadius * 0.95), 7, 22);
+    // Scale bristle count smoothly by nominal brush radius so <=20px fine brushes
+    // avoid redundant overlapping hair passes while large brushes keep full richness.
+    const nominalRadius = Math.max(0.5, settings.size * 0.5);
+    const count =
+      nominalRadius <= 4
+        ? 3
+        : nominalRadius <= 7
+          ? 5
+          : clamp(Math.round(nominalRadius * 0.85), 7, 22);
     const baseRgb = hexToRgb(settings.color);
     const mix = clamp(settings.oilMix ?? 0.58, 0, 1);
     const bristles: OilBristle[] = [];
-
-    // Sample a small organic cluster at stroke origin to seed initial wet colors
-    const samplePts: Point2D[] = [];
-    const meta: Array<{
-      offsetNorm: number;
-      widthFactor: number;
-      initialLoad: number;
-      shadeOffset: number;
-      ridgeWeight: number;
-      phase: number;
-    }> = [];
 
     for (let i = 0; i < count; i++) {
       const t = count > 1 ? i / (count - 1) : 0.5;
@@ -1134,62 +1720,67 @@ export class InfiniteCanvasEngine {
       const offsetNorm = clamp(baseNorm + (h1 - 0.5) * 0.14, -0.96, 0.96);
       const centerWeight = 1 - Math.abs(offsetNorm) * 0.35;
       const widthFactor = (0.76 + h2 * 0.48) * (0.88 + centerWeight * 0.22);
-      const initialLoad = clamp(0.8 + centerWeight * 0.22 + (h3 - 0.5) * 0.12, 0.68, 1.06);
+      const initialLoad = clamp(
+        0.8 + centerWeight * 0.22 + (h3 - 0.5) * 0.12,
+        0.68,
+        1.06
+      );
       const shadeOffset = ((i % 3) - 1) * 4.5 + (h2 - 0.5) * 5;
       const ridgeWeight = h3 > 0.42 ? 0.5 + h3 * 0.5 : 0;
       const phase = h1 * Math.PI * 2;
 
-      meta.push({
-        offsetNorm,
-        widthFactor,
-        initialLoad,
-        shadeOffset,
-        ridgeWeight,
-        phase,
-      });
-
-      const sampleAngle = t * Math.PI * 2;
-      const sampleR = Math.abs(offsetNorm) * initialRadius * 0.65;
-      samplePts.push({
-        x: worldPos.x + Math.cos(sampleAngle) * sampleR,
-        y: worldPos.y + Math.sin(sampleAngle) * sampleR,
-      });
-    }
-
-    const sampled = this.sampleLayerPixelsBatch(layerId, samplePts);
-
-    for (let i = 0; i < count; i++) {
-      const m = meta[i];
-      const s = sampled[i];
       let r = baseRgb.r;
       let g = baseRgb.g;
       let b = baseRgb.b;
 
-      if (s && s.a > 12 && mix > 0) {
-        const pickup = clamp(mix * 0.48 * (s.a / 255), 0, 0.58);
-        r = r * (1 - pickup) + s.r * pickup;
-        g = g * (1 - pickup) + s.g * pickup;
-        b = b * (1 - pickup) + s.b * pickup;
+      // Seed initial wet colors from CPU tile snapshot cache when mixing is enabled
+      if (mix > 0.001 && sampleCache) {
+        const sampleAngle = t * Math.PI * 2;
+        const sampleR = Math.abs(offsetNorm) * initialRadius * 0.65;
+        const sx = worldPos.x + Math.cos(sampleAngle) * sampleR;
+        const sy = worldPos.y + Math.sin(sampleAngle) * sampleR;
+        const tx = Math.floor(sx / TILE_SIZE);
+        const ty = Math.floor(sy / TILE_SIZE);
+        const tileData = this.getOilTilePixelData(
+          layerId,
+          sampleCache,
+          historyEntry,
+          tx,
+          ty
+        );
+        if (tileData) {
+          const lx = clamp(Math.floor(sx - tx * TILE_SIZE), 0, TILE_SIZE - 1);
+          const ly = clamp(Math.floor(sy - ty * TILE_SIZE), 0, TILE_SIZE - 1);
+          const off = (ly * TILE_SIZE + lx) * 4;
+          const sa = tileData[off + 3];
+          if (sa > 12) {
+            const pickup = clamp(mix * 0.48 * (sa / 255), 0, 0.58);
+            r = r * (1 - pickup) + tileData[off] * pickup;
+            g = g * (1 - pickup) + tileData[off + 1] * pickup;
+            b = b * (1 - pickup) + tileData[off + 2] * pickup;
+          }
+        }
       }
 
       bristles.push({
-        offsetNorm: m.offsetNorm,
-        widthFactor: m.widthFactor,
-        initialLoad: m.initialLoad,
-        load: m.initialLoad,
+        offsetNorm,
+        widthFactor,
+        initialLoad,
+        load: initialLoad,
         r,
         g,
         b,
         prevX: worldPos.x,
         prevY: worldPos.y,
-        shadeOffset: m.shadeOffset,
-        ridgeWeight: m.ridgeWeight,
-        phase: m.phase,
+        shadeOffset,
+        ridgeWeight,
+        phase,
       });
     }
 
     return {
       bristles,
+      baseRgb,
       angle: 0,
       angleInitialized: false,
       prevCenterX: worldPos.x,
@@ -1197,6 +1788,18 @@ export class InfiniteCanvasEngine {
       prevRadius: initialRadius,
       distSinceSample: 0,
       totalDist: 0,
+      scratchNextX: new Float64Array(count),
+      scratchNextY: new Float64Array(count),
+      scratchTmpR: new Float32Array(count),
+      scratchTmpG: new Float32Array(count),
+      scratchTmpB: new Float32Array(count),
+      stepPool: [],
+      batchCount: 0,
+      batchHasSheen: false,
+      batchMinX: Infinity,
+      batchMinY: Infinity,
+      batchMaxX: -Infinity,
+      batchMaxY: -Infinity,
     };
   }
 
@@ -1244,12 +1847,18 @@ export class InfiniteCanvasEngine {
     );
   }
 
-  private advanceOilStroke(
+  /**
+   * Advances oil bristle physics for one Bezier sample and appends the step into
+   * the stroke's reusable segment batch (zero per-step object/array allocations,
+   * CPU-cached underpaint sampling, no per-step GPU flush).
+   */
+  private collectOilStep(
     stroke: ActiveStrokeState,
     x: number,
     y: number,
     curvedPressure: number,
-    taperFactor = 1
+    taperFactor: number,
+    zoomOutSoftBoost: number
   ): void {
     const oil = stroke.oilState;
     if (!oil) return;
@@ -1259,7 +1868,7 @@ export class InfiniteCanvasEngine {
     const stepLen = Math.hypot(dx, dy);
     if (stepLen < 0.15) return;
 
-    const {settings, layerId, activeHistory} = stroke;
+    const {settings, layerId, activeHistory, oilSampleCache} = stroke;
     const {sizeFactor} = computeStrokeDynamicsFactors({
       curvedPressure,
       hasRealPressure: stroke.hasRealPressure,
@@ -1301,67 +1910,88 @@ export class InfiniteCanvasEngine {
 
     const bristles = oil.bristles;
     const count = bristles.length;
-    const nextPositions: Point2D[] = new Array(count);
+    const nextX = oil.scratchNextX;
+    const nextY = oil.scratchNextY;
 
     for (let i = 0; i < count; i++) {
       const b = bristles[i];
       const sway =
         Math.sin(oil.totalDist * 0.018 + b.phase) * radius * 0.032;
       const off = b.offsetNorm * spread + sway;
-      nextPositions[i] = {
-        x: x + perpX * off,
-        y: y + perpY * off,
-      };
+      nextX[i] = x + perpX * off;
+      nextY[i] = y + perpY * off;
     }
 
-    // 1) Batched per-bristle wet color pickup + gentle lateral blending
+    // 1) Throttled per-bristle wet color pickup from per-stroke CPU tile snapshot cache
     const mixStrength = clamp(settings.oilMix ?? 0.58, 0, 1);
     const oilLoad = clamp(settings.oilLoad ?? 0.72, 0.1, 1);
-    const sampleInterval = Math.max(1.5, radius * 0.18);
+    const sampleInterval = Math.max(6.0, radius * 0.52) * zoomOutSoftBoost;
 
-    if (oil.distSinceSample >= sampleInterval) {
+    if (
+      mixStrength > 0.001 &&
+      oilSampleCache &&
+      oil.distSinceSample >= sampleInterval
+    ) {
       oil.distSinceSample = 0;
       const lookahead = clamp(radius * 0.22, 1.5, 4.5);
-      const samplePts: Point2D[] = new Array(count);
-      for (let i = 0; i < count; i++) {
-        samplePts[i] = {
-          x: nextPositions[i].x + fwdX * lookahead,
-          y: nextPositions[i].y + fwdY * lookahead,
-        };
-      }
+      const baseRgb = oil.baseRgb;
 
-      const sampled = this.sampleLayerPixelsBatch(layerId, samplePts);
-      const baseRgb = hexToRgb(settings.color);
+      // Fast-path tile caching across bristles in the same step
+      let lastTx = Number.NaN;
+      let lastTy = Number.NaN;
+      let lastTileData: Uint8ClampedArray | null = null;
 
       for (let i = 0; i < count; i++) {
         const b = bristles[i];
-        const s = sampled[i];
-        if (s && s.a > 10 && mixStrength > 0) {
-          const alphaFrac = s.a / 255;
-          const pickup = clamp(mixStrength * 0.44 * alphaFrac, 0, 0.56);
-          b.r = b.r * (1 - pickup) + s.r * pickup;
-          b.g = b.g * (1 - pickup) + s.g * pickup;
-          b.b = b.b * (1 - pickup) + s.b * pickup;
-          // Wet underpaint lubricates bristles slightly
-          b.load = Math.min(
-            b.initialLoad,
-            b.load + 0.024 * mixStrength * alphaFrac
+        const sx = nextX[i] + fwdX * lookahead;
+        const sy = nextY[i] + fwdY * lookahead;
+        const tx = Math.floor(sx / TILE_SIZE);
+        const ty = Math.floor(sy / TILE_SIZE);
+        if (tx !== lastTx || ty !== lastTy) {
+          lastTx = tx;
+          lastTy = ty;
+          lastTileData = this.getOilTilePixelData(
+            layerId,
+            oilSampleCache,
+            activeHistory,
+            tx,
+            ty
           );
-        } else {
-          // Gentle recharge toward selected color inversely weighted by mix strength
-          const recharge =
-            (1 - mixStrength * 0.85) * 0.055 * clamp(b.load, 0.12, 1);
-          b.r = b.r * (1 - recharge) + baseRgb.r * recharge;
-          b.g = b.g * (1 - recharge) + baseRgb.g * recharge;
-          b.b = b.b * (1 - recharge) + baseRgb.b * recharge;
         }
+
+        if (lastTileData) {
+          const lx = clamp(Math.floor(sx - tx * TILE_SIZE), 0, TILE_SIZE - 1);
+          const ly = clamp(Math.floor(sy - ty * TILE_SIZE), 0, TILE_SIZE - 1);
+          const off = (ly * TILE_SIZE + lx) * 4;
+          const sa = lastTileData[off + 3];
+          if (sa > 10) {
+            const alphaFrac = sa / 255;
+            const pickup = clamp(mixStrength * 0.44 * alphaFrac, 0, 0.56);
+            b.r = b.r * (1 - pickup) + lastTileData[off] * pickup;
+            b.g = b.g * (1 - pickup) + lastTileData[off + 1] * pickup;
+            b.b = b.b * (1 - pickup) + lastTileData[off + 2] * pickup;
+            // Wet underpaint lubricates bristles slightly
+            b.load = Math.min(
+              b.initialLoad,
+              b.load + 0.024 * mixStrength * alphaFrac
+            );
+            continue;
+          }
+        }
+
+        // Gentle recharge toward selected color inversely weighted by mix strength
+        const recharge =
+          (1 - mixStrength * 0.85) * 0.055 * clamp(b.load, 0.12, 1);
+        b.r = b.r * (1 - recharge) + baseRgb.r * recharge;
+        b.g = b.g * (1 - recharge) + baseRgb.g * recharge;
+        b.b = b.b * (1 - recharge) + baseRgb.b * recharge;
       }
 
-      // Subtle lateral diffusion between adjacent bristles for buttery creamy streaks
+      // Subtle lateral diffusion between adjacent bristles using pre-allocated scratch buffers
       if (count >= 3) {
-        const tmpR = new Float32Array(count);
-        const tmpG = new Float32Array(count);
-        const tmpB = new Float32Array(count);
+        const tmpR = oil.scratchTmpR;
+        const tmpG = oil.scratchTmpG;
+        const tmpB = oil.scratchTmpB;
         for (let i = 0; i < count; i++) {
           tmpR[i] = bristles[i].r;
           tmpG[i] = bristles[i].g;
@@ -1406,116 +2036,311 @@ export class InfiniteCanvasEngine {
     avgB = Math.round(avgB / count);
     avgLoad = clamp(avgLoad / count, 0, 1);
 
-    // 3) 3-Layer Continuous Creamy Ribbon Rendering
+    // 3) Record step into reusable segment batch
     const pad = Math.max(radius, oil.prevRadius) * 1.38 + 3;
     const minX = Math.min(oil.prevCenterX, x) - pad;
     const maxX = Math.max(oil.prevCenterX, x) + pad;
     const minY = Math.min(oil.prevCenterY, y) - pad;
     const maxY = Math.max(oil.prevCenterY, y) + pad;
+    if (minX < oil.batchMinX) oil.batchMinX = minX;
+    if (minY < oil.batchMinY) oil.batchMinY = minY;
+    if (maxX > oil.batchMaxX) oil.batchMaxX = maxX;
+    if (maxY > oil.batchMaxY) oil.batchMaxY = maxY;
 
-    const prevCX = oil.prevCenterX;
-    const prevCY = oil.prevCenterY;
+    let step = oil.stepPool[oil.batchCount];
+    if (!step) {
+      step = this.createOilStepRecord(count);
+      oil.stepPool.push(step);
+    }
+    oil.batchCount += 1;
+
     const strandBaseWidth = (radius * 2.18) / count;
-    const drawSheen = radius >= 3.5;
+    // Enable impasto ridge sheen only on brushes >= ~19-20px where directional highlights are visible
+    const drawSheen = radius >= 9.5;
+    if (drawSheen) {
+      oil.batchHasSheen = true;
+    }
     const ridgeShift = clamp(radius * 0.045, 0.5, 1.35);
+
+    step.prevCX = oil.prevCenterX;
+    step.prevCY = oil.prevCenterY;
+    step.cx = x;
+    step.cy = y;
+    step.avgR = avgR;
+    step.avgG = avgG;
+    step.avgB = avgB;
+    step.bodyAlpha = clamp(settings.opacity * 0.24 * avgLoad, 0.03, 0.36);
+    step.bodyWidth = Math.max(1.4, radius * 1.72 * (0.65 + 0.35 * avgLoad));
+    step.drawSheen = drawSheen;
     // Fixed soft upper-left studio light direction (-0.707, -0.707)
-    const hiDx = -0.707 * ridgeShift;
-    const hiDy = -0.707 * ridgeShift;
+    step.hiDx = -0.707 * ridgeShift;
+    step.hiDy = -0.707 * ridgeShift;
+
+    for (let i = 0; i < count; i++) {
+      const b = bristles[i];
+      const loadVis = clamp(b.load, 0, 1);
+      const edgeSoft = 1 - Math.abs(b.offsetNorm) * 0.22;
+      step.prevX[i] = b.prevX;
+      step.prevY[i] = b.prevY;
+      step.nextX[i] = nextX[i];
+      step.nextY[i] = nextY[i];
+      step.rCol[i] = clamp(Math.round(b.r + b.shadeOffset * 0.45), 0, 255);
+      step.gCol[i] = clamp(Math.round(b.g + b.shadeOffset * 0.45), 0, 255);
+      step.bCol[i] = clamp(Math.round(b.b + b.shadeOffset * 0.45), 0, 255);
+      step.alpha[i] = clamp(
+        settings.opacity * (0.26 + 0.56 * loadVis) * edgeSoft,
+        0.04,
+        0.88
+      );
+      step.strandW[i] = Math.max(
+        1.0,
+        strandBaseWidth * b.widthFactor * (0.42 + 0.58 * loadVis)
+      );
+
+      if (drawSheen && b.ridgeWeight > 0 && b.load >= 0.32) {
+        step.ridgeW[i] = Math.max(0.7, strandBaseWidth * b.widthFactor * 0.34);
+        step.shadowAlpha[i] = clamp(
+          settings.opacity * 0.042 * b.load * b.ridgeWeight,
+          0.008,
+          0.048
+        );
+        step.litAlpha[i] = clamp(
+          settings.opacity * 0.065 * b.load * b.ridgeWeight,
+          0.01,
+          0.072
+        );
+      } else {
+        step.shadowAlpha[i] = 0;
+        step.litAlpha[i] = 0;
+      }
+
+      // Advance bristle history coordinates
+      b.prevX = nextX[i];
+      b.prevY = nextY[i];
+    }
+
+    oil.prevCenterX = x;
+    oil.prevCenterY = y;
+    oil.prevRadius = radius;
+  }
+
+  /**
+   * Flushes all accumulated oil steps for a curve segment inside a single drawAcrossTiles
+   * lock & clip per tile, coalescing consecutive compatible steps into continuous polylines.
+   */
+  private flushOilBatch(stroke: ActiveStrokeState): void {
+    const oil = stroke.oilState;
+    if (!oil || oil.batchCount <= 0 || oil.batchMinX >= oil.batchMaxX) {
+      return;
+    }
+
+    const stepCount = oil.batchCount;
+    const steps = oil.stepPool;
+    const bristles = oil.bristles;
+    const bristleCount = bristles.length;
+    const hasSheen = oil.batchHasSheen;
+    const bounds = {
+      minX: oil.batchMinX,
+      minY: oil.batchMinY,
+      maxX: oil.batchMaxX,
+      maxY: oil.batchMaxY,
+    };
 
     this.drawAcrossTiles(
-      layerId,
-      {minX, minY, maxX, maxY},
-      activeHistory,
+      stroke.layerId,
+      bounds,
+      stroke.activeHistory,
       null,
       (ctx) => {
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
 
-        // Layer A: Soft unified creamy paint body (eliminates gaps between bristles)
-        ctx.globalAlpha = clamp(settings.opacity * 0.24 * avgLoad, 0.03, 0.36);
-        ctx.strokeStyle = `rgb(${avgR},${avgG},${avgB})`;
-        ctx.lineWidth = Math.max(1.4, radius * 1.72 * (0.65 + 0.35 * avgLoad));
-        ctx.beginPath();
-        ctx.moveTo(prevCX, prevCY);
-        ctx.lineTo(x, y);
-        ctx.stroke();
+        // Layer A: Soft unified creamy paint body (coalesced into polylines)
+        let runR = -1;
+        let runG = -1;
+        let runB = -1;
+        let runAlpha = -1;
+        let runWidth = -1;
+        let pathOpen = false;
 
-        // Layer B: Continuous per-bristle wet color ribbons
-        for (let i = 0; i < count; i++) {
-          const b = bristles[i];
-          const np = nextPositions[i];
-          const loadVis = clamp(b.load, 0, 1);
-          const edgeSoft = 1 - Math.abs(b.offsetNorm) * 0.22;
-          const strandW = Math.max(
-            1.0,
-            strandBaseWidth * b.widthFactor * (0.42 + 0.58 * loadVis)
-          );
-          const rCol = clamp(Math.round(b.r + b.shadeOffset * 0.45), 0, 255);
-          const gCol = clamp(Math.round(b.g + b.shadeOffset * 0.45), 0, 255);
-          const bCol = clamp(Math.round(b.b + b.shadeOffset * 0.45), 0, 255);
+        for (let s = 0; s < stepCount; s++) {
+          const st = steps[s];
+          const canMerge =
+            pathOpen &&
+            Math.abs(st.avgR - runR) <= 1 &&
+            Math.abs(st.avgG - runG) <= 1 &&
+            Math.abs(st.avgB - runB) <= 1 &&
+            Math.abs(st.bodyAlpha - runAlpha) <= 0.025 &&
+            Math.abs(st.bodyWidth - runWidth) <= 0.45;
 
-          ctx.globalAlpha = clamp(
-            settings.opacity * (0.26 + 0.56 * loadVis) * edgeSoft,
-            0.04,
-            0.88
-          );
-          ctx.strokeStyle = `rgb(${rCol},${gCol},${bCol})`;
-          ctx.lineWidth = strandW;
-          ctx.beginPath();
-          ctx.moveTo(b.prevX, b.prevY);
-          ctx.lineTo(np.x, np.y);
+          if (canMerge) {
+            ctx.lineTo(st.cx, st.cy);
+          } else {
+            if (pathOpen) {
+              ctx.stroke();
+            }
+            runR = st.avgR;
+            runG = st.avgG;
+            runB = st.avgB;
+            runAlpha = st.bodyAlpha;
+            runWidth = st.bodyWidth;
+            ctx.globalAlpha = runAlpha;
+            ctx.strokeStyle = `rgb(${runR},${runG},${runB})`;
+            ctx.lineWidth = runWidth;
+            ctx.beginPath();
+            ctx.moveTo(st.prevCX, st.prevCY);
+            ctx.lineTo(st.cx, st.cy);
+            pathOpen = true;
+          }
+        }
+        if (pathOpen) {
           ctx.stroke();
         }
 
-        // Layer C: Whisper-soft directional impasto ridge highlight & trough shadow
-        if (drawSheen) {
-          for (let i = 0; i < count; i++) {
-            const b = bristles[i];
-            if (b.ridgeWeight <= 0 || b.load < 0.32) continue;
-            const np = nextPositions[i];
-            const ridgeW = Math.max(
-              0.7,
-              strandBaseWidth * b.widthFactor * 0.34
-            );
+        // Layer B: Continuous per-bristle wet color ribbons (coalesced per bristle)
+        for (let i = 0; i < bristleCount; i++) {
+          runR = -1;
+          runG = -1;
+          runB = -1;
+          runAlpha = -1;
+          runWidth = -1;
+          pathOpen = false;
 
-            // Soft shadow trough opposite the light
-            ctx.globalAlpha = clamp(
-              settings.opacity * 0.042 * b.load * b.ridgeWeight,
-              0.008,
-              0.048
-            );
-            ctx.strokeStyle = 'rgb(14,14,20)';
-            ctx.lineWidth = ridgeW;
-            ctx.beginPath();
-            ctx.moveTo(b.prevX - hiDx, b.prevY - hiDy);
-            ctx.lineTo(np.x - hiDx, np.y - hiDy);
-            ctx.stroke();
+          for (let s = 0; s < stepCount; s++) {
+            const st = steps[s];
+            const r = st.rCol[i];
+            const g = st.gCol[i];
+            const b = st.bCol[i];
+            const a = st.alpha[i];
+            const w = st.strandW[i];
 
-            // Soft lit paint ridge toward upper-left light
-            ctx.globalAlpha = clamp(
-              settings.opacity * 0.065 * b.load * b.ridgeWeight,
-              0.01,
-              0.072
-            );
-            ctx.strokeStyle = 'rgb(255,255,255)';
-            ctx.lineWidth = ridgeW;
-            ctx.beginPath();
-            ctx.moveTo(b.prevX + hiDx, b.prevY + hiDy);
-            ctx.lineTo(np.x + hiDx, np.y + hiDy);
+            const canMerge =
+              pathOpen &&
+              Math.abs(r - runR) <= 1 &&
+              Math.abs(g - runG) <= 1 &&
+              Math.abs(b - runB) <= 1 &&
+              Math.abs(a - runAlpha) <= 0.025 &&
+              Math.abs(w - runWidth) <= 0.4;
+
+            if (canMerge) {
+              ctx.lineTo(st.nextX[i], st.nextY[i]);
+            } else {
+              if (pathOpen) {
+                ctx.stroke();
+              }
+              runR = r;
+              runG = g;
+              runB = b;
+              runAlpha = a;
+              runWidth = w;
+              ctx.globalAlpha = runAlpha;
+              ctx.strokeStyle = `rgb(${runR},${runG},${runB})`;
+              ctx.lineWidth = runWidth;
+              ctx.beginPath();
+              ctx.moveTo(st.prevX[i], st.prevY[i]);
+              ctx.lineTo(st.nextX[i], st.nextY[i]);
+              pathOpen = true;
+            }
+          }
+          if (pathOpen) {
             ctx.stroke();
+          }
+        }
+
+        // Layer C: Whisper-soft directional impasto ridge highlight & trough shadow (only >= ~19px)
+        if (hasSheen) {
+          // Shadow troughs
+          ctx.strokeStyle = 'rgb(14,14,20)';
+          for (let i = 0; i < bristleCount; i++) {
+            if (bristles[i].ridgeWeight <= 0) continue;
+            runAlpha = -1;
+            runWidth = -1;
+            pathOpen = false;
+
+            for (let s = 0; s < stepCount; s++) {
+              const st = steps[s];
+              const sa = st.shadowAlpha[i];
+              if (sa <= 0) {
+                if (pathOpen) {
+                  ctx.stroke();
+                  pathOpen = false;
+                }
+                continue;
+              }
+              const rw = st.ridgeW[i];
+              const canMerge =
+                pathOpen &&
+                Math.abs(sa - runAlpha) <= 0.01 &&
+                Math.abs(rw - runWidth) <= 0.35;
+
+              if (canMerge) {
+                ctx.lineTo(st.nextX[i] - st.hiDx, st.nextY[i] - st.hiDy);
+              } else {
+                if (pathOpen) {
+                  ctx.stroke();
+                }
+                runAlpha = sa;
+                runWidth = rw;
+                ctx.globalAlpha = runAlpha;
+                ctx.lineWidth = runWidth;
+                ctx.beginPath();
+                ctx.moveTo(st.prevX[i] - st.hiDx, st.prevY[i] - st.hiDy);
+                ctx.lineTo(st.nextX[i] - st.hiDx, st.nextY[i] - st.hiDy);
+                pathOpen = true;
+              }
+            }
+            if (pathOpen) {
+              ctx.stroke();
+            }
+          }
+
+          // Lit paint ridges
+          ctx.strokeStyle = 'rgb(255,255,255)';
+          for (let i = 0; i < bristleCount; i++) {
+            if (bristles[i].ridgeWeight <= 0) continue;
+            runAlpha = -1;
+            runWidth = -1;
+            pathOpen = false;
+
+            for (let s = 0; s < stepCount; s++) {
+              const st = steps[s];
+              const la = st.litAlpha[i];
+              if (la <= 0) {
+                if (pathOpen) {
+                  ctx.stroke();
+                  pathOpen = false;
+                }
+                continue;
+              }
+              const rw = st.ridgeW[i];
+              const canMerge =
+                pathOpen &&
+                Math.abs(la - runAlpha) <= 0.012 &&
+                Math.abs(rw - runWidth) <= 0.35;
+
+              if (canMerge) {
+                ctx.lineTo(st.nextX[i] + st.hiDx, st.nextY[i] + st.hiDy);
+              } else {
+                if (pathOpen) {
+                  ctx.stroke();
+                }
+                runAlpha = la;
+                runWidth = rw;
+                ctx.globalAlpha = runAlpha;
+                ctx.lineWidth = runWidth;
+                ctx.beginPath();
+                ctx.moveTo(st.prevX[i] + st.hiDx, st.prevY[i] + st.hiDy);
+                ctx.lineTo(st.nextX[i] + st.hiDx, st.nextY[i] + st.hiDy);
+                pathOpen = true;
+              }
+            }
+            if (pathOpen) {
+              ctx.stroke();
+            }
           }
         }
       }
     );
-
-    // Advance bristle & center history coordinates
-    for (let i = 0; i < count; i++) {
-      bristles[i].prevX = nextPositions[i].x;
-      bristles[i].prevY = nextPositions[i].y;
-    }
-    oil.prevCenterX = x;
-    oil.prevCenterY = y;
-    oil.prevRadius = radius;
   }
 
   /**
@@ -1532,7 +2357,12 @@ export class InfiniteCanvasEngine {
   ): string | null {
     if (source === 'active') {
       const activeLayer = layers.find((l) => l.id === activeLayerId);
-      if (!activeLayer || !activeLayer.visible || activeLayer.opacity <= 0) {
+      if (
+        !activeLayer ||
+        activeLayer.isFolder ||
+        !isLayerEffectivelyVisible(activeLayer, layers) ||
+        activeLayer.opacity <= 0
+      ) {
         return null;
       }
       const sampled = this.sampleLayerPixel(
@@ -1546,23 +2376,58 @@ export class InfiniteCanvasEngine {
       return rgbToHex(sampled.r, sampled.g, sampled.b);
     }
 
-    // All visible layers composited over the board's current paper background color
-    const bg = hexToRgb(backgroundColor);
-    let outR = bg.r;
-    let outG = bg.g;
-    let outB = bg.b;
+    // All visible layers/folders composited accurately over paper background (respects blend modes & clipping)
+    const rCtx = getSharedTileReadbackCtx();
+    if (!rCtx) {
+      return backgroundColor || '#FFFFFF';
+    }
+    const wx = Math.floor(worldPos.x);
+    const wy = Math.floor(worldPos.y);
+    const tx = Math.floor(wx / TILE_SIZE);
+    const ty = Math.floor(wy / TILE_SIZE);
+    const singleTileRange = {minTx: tx, maxTx: tx, minTy: ty, maxTy: ty};
 
-    for (const layer of layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const sampled = this.sampleLayerPixel(layer.id, worldPos.x, worldPos.y);
-      if (!sampled || sampled.a === 0) continue;
-      const effA = clamp((sampled.a / 255) * layer.opacity, 0, 1);
-      outR = sampled.r * effA + outR * (1 - effA);
-      outG = sampled.g * effA + outG * (1 - effA);
-      outB = sampled.b * effA + outB * (1 - effA);
+    rCtx.save();
+    rCtx.setTransform(1, 0, 0, 1, 0, 0);
+    rCtx.globalAlpha = 1;
+    rCtx.globalCompositeOperation = 'source-over';
+    rCtx.fillStyle = backgroundColor || '#FFFFFF';
+    rCtx.fillRect(0, 0, 1, 1);
+
+    const tempPool: HTMLCanvasElement[] = [];
+    try {
+      this.compositeLayerTree({
+        destCtx: rCtx,
+        canvasW: 1,
+        canvasH: 1,
+        layers,
+        parentId: '',
+        applyTransform: (c) => {
+          c.setTransform(1, 0, 0, 1, -wx, -wy);
+        },
+        renderLayerContent: (c, layer, opacity, compositeOp) => {
+          const tileMap = this.layerTiles.get(layer.id);
+          if (!tileMap || tileMap.size === 0) return;
+          const tile = tileMap.get(tileLocalKey(tx, ty));
+          if (!tile) return;
+          c.save();
+          c.globalAlpha = opacity;
+          c.globalCompositeOperation = compositeOp;
+          c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+          c.restore();
+        },
+        tileRange: singleTileRange,
+        ephemeralPool: tempPool,
+      });
+    } finally {
+      for (const sc of tempPool) {
+        releaseCanvasBackingStore(sc);
+      }
     }
 
-    return rgbToHex(outR, outG, outB);
+    const px = rCtx.getImageData(0, 0, 1, 1).data;
+    rCtx.restore();
+    return rgbToHex(px[0], px[1], px[2]);
   }
 
   private applyPolygonClip(
@@ -1777,7 +2642,8 @@ export class InfiniteCanvasEngine {
     historyEntry: HistoryEntry | null,
     targetMap: Map<string, HTMLCanvasElement> | null,
     drawFn: (ctx: CanvasRenderingContext2D, tileBounds: WorldBounds) => void,
-    ignoreSelectionMask = false
+    ignoreSelectionMask = false,
+    respectAlphaLock = true
   ): void {
     const activeMask = ignoreSelectionMask ? null : this.selectionMask;
     if (activeMask && !boundsIntersect(bounds, activeMask.bounds)) {
@@ -1797,6 +2663,15 @@ export class InfiniteCanvasEngine {
       if (clampedMaxX <= clampedMinX || clampedMaxY <= clampedMinY) {
         return;
       }
+    }
+
+    const applyAlphaLock =
+      !targetMap && respectAlphaLock && this.alphaLockedLayerIds.has(layerId);
+    const existingLayerMap = applyAlphaLock
+      ? this.layerTiles.get(layerId) ?? null
+      : null;
+    if (applyAlphaLock && (!existingLayerMap || existingLayerMap.size === 0)) {
+      return;
     }
 
     const minTx = Math.floor(clampedMinX / TILE_SIZE);
@@ -1826,6 +2701,10 @@ export class InfiniteCanvasEngine {
           }
           tile = existing;
         } else {
+          if (applyAlphaLock && !existingLayerMap?.has(tileLocalKey(tx, ty))) {
+            // Transparent tile cannot receive pixels when alphaLock is active
+            continue;
+          }
           if (historyEntry) {
             this.snapshotTileForHistory(historyEntry, layerId, tx, ty);
           }
@@ -1844,6 +2723,9 @@ export class InfiniteCanvasEngine {
         }
         if (activeMask) {
           this.applyPolygonClip(ctx, activeMask.worldPoints);
+        }
+        if (applyAlphaLock) {
+          ctx.globalCompositeOperation = 'source-atop';
         }
         drawFn(ctx, tileBounds);
         ctx.restore();
@@ -1900,13 +2782,23 @@ export class InfiniteCanvasEngine {
     initTilt: StylusTiltInput,
     customStamp: ActiveStrokeState['customStamp'],
     sharedHistory: HistoryEntry,
+    sharedOilSampleCache: Map<string, Uint8ClampedArray | null> | null,
     sharedWatercolorTiles: Map<string, HTMLCanvasElement> | null,
-    sharedInkBufferTiles: Map<string, HTMLCanvasElement> | null
+    sharedInkBufferTiles: Map<string, HTMLCanvasElement> | null,
+    sharedAirbrushCoverageTiles: Map<string, AirbrushCoverageTile> | null,
+    sharedAirbrushPreviewTiles: Map<string, HTMLCanvasElement> | null
   ): ActiveStrokeState {
     const oilInitialRadius = Math.max(1.1, initialRadius);
     const oilState =
       !customStamp && tool === 'oil'
-        ? this.createOilStrokeState(layerId, settings, worldPos, oilInitialRadius)
+        ? this.createOilStrokeState(
+            layerId,
+            settings,
+            worldPos,
+            oilInitialRadius,
+            sharedOilSampleCache,
+            sharedHistory
+          )
         : null;
 
     const branch: ActiveStrokeState = {
@@ -1947,8 +2839,11 @@ export class InfiniteCanvasEngine {
       hasMoved: false,
       airbrushDabCount: 0,
       oilState,
+      oilSampleCache: sharedOilSampleCache,
       watercolorTiles: sharedWatercolorTiles,
       inkBufferTiles: sharedInkBufferTiles,
+      airbrushCoverageTiles: sharedAirbrushCoverageTiles,
+      airbrushPreviewTiles: sharedAirbrushPreviewTiles,
       customStamp,
       activeHistory: sharedHistory,
     };
@@ -2164,13 +3059,25 @@ export class InfiniteCanvasEngine {
       tool === 'pen' &&
       settings.penVariant === 'ink' &&
       settings.opacity < 0.995;
+    const useAirbrushCoverageBuffer =
+      !customStamp && tool === 'spray' && settings.airbrushMode !== 'blur';
 
     const sharedHistory: HistoryEntry = {tiles: new Map()};
+    const sharedOilSampleCache =
+      !customStamp && tool === 'oil'
+        ? new Map<string, Uint8ClampedArray | null>()
+        : null;
     const sharedWatercolorTiles =
       !customStamp && tool === 'watercolor'
         ? new Map<string, HTMLCanvasElement>()
         : null;
     const sharedInkBufferTiles = useInkBuffer
+      ? new Map<string, HTMLCanvasElement>()
+      : null;
+    const sharedAirbrushCoverageTiles = useAirbrushCoverageBuffer
+      ? new Map<string, AirbrushCoverageTile>()
+      : null;
+    const sharedAirbrushPreviewTiles = useAirbrushCoverageBuffer
       ? new Map<string, HTMLCanvasElement>()
       : null;
 
@@ -2191,8 +3098,11 @@ export class InfiniteCanvasEngine {
       initTilt,
       customStamp,
       sharedHistory,
+      sharedOilSampleCache,
       sharedWatercolorTiles,
-      sharedInkBufferTiles
+      sharedInkBufferTiles,
+      sharedAirbrushCoverageTiles,
+      sharedAirbrushPreviewTiles
     );
 
     const symList = options?.symmetryTransforms ?? [];
@@ -2216,11 +3126,106 @@ export class InfiniteCanvasEngine {
         mirroredTilt,
         customStamp,
         sharedHistory,
+        sharedOilSampleCache,
         sharedWatercolorTiles,
-        sharedInkBufferTiles
+        sharedInkBufferTiles,
+        sharedAirbrushCoverageTiles,
+        sharedAirbrushPreviewTiles
       );
       return {stroke: branch, transform};
     });
+  }
+
+  /**
+   * Accumulates a batch of airbrush dabs into the stroke's 32-bit Float32Array
+   * coverage tiles and updates their single-color RGBA preview canvases.
+   */
+  private accumulateAirbrushBatch(
+    stroke: ActiveStrokeState,
+    bounds: {minX: number; minY: number; maxX: number; maxY: number},
+    dabs: readonly AirbrushDabSample[]
+  ): void {
+    const covMap = stroke.airbrushCoverageTiles;
+    const previewMap = stroke.airbrushPreviewTiles;
+    if (!covMap || !previewMap || dabs.length === 0) return;
+
+    const activeMask = this.selectionMask;
+    if (activeMask && !boundsIntersect(bounds, activeMask.bounds)) {
+      return;
+    }
+
+    const page = this.pageBounds;
+    let clampedMinX = bounds.minX;
+    let clampedMinY = bounds.minY;
+    let clampedMaxX = bounds.maxX;
+    let clampedMaxY = bounds.maxY;
+    if (page) {
+      clampedMinX = Math.max(0, clampedMinX);
+      clampedMinY = Math.max(0, clampedMinY);
+      clampedMaxX = Math.min(page.width, clampedMaxX);
+      clampedMaxY = Math.min(page.height, clampedMaxY);
+      if (clampedMaxX <= clampedMinX || clampedMaxY <= clampedMinY) {
+        return;
+      }
+    }
+
+    const minTx = Math.floor(clampedMinX / TILE_SIZE);
+    const maxTx = Math.floor(
+      Math.max(clampedMinX, clampedMaxX - 0.001) / TILE_SIZE
+    );
+    const minTy = Math.floor(clampedMinY / TILE_SIZE);
+    const maxTy = Math.floor(
+      Math.max(clampedMinY, clampedMaxY - 0.001) / TILE_SIZE
+    );
+
+    const applyAlphaLock = this.alphaLockedLayerIds.has(stroke.layerId);
+    const existingLayerMap = applyAlphaLock
+      ? this.layerTiles.get(stroke.layerId) ?? null
+      : null;
+    if (applyAlphaLock && (!existingLayerMap || existingLayerMap.size === 0)) {
+      return;
+    }
+
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const tileBounds: WorldBounds = {
+          minX: tx * TILE_SIZE,
+          minY: ty * TILE_SIZE,
+          maxX: (tx + 1) * TILE_SIZE,
+          maxY: (ty + 1) * TILE_SIZE,
+        };
+        if (activeMask && !boundsIntersect(tileBounds, activeMask.bounds)) {
+          continue;
+        }
+        const lKey = tileLocalKey(tx, ty);
+        if (applyAlphaLock && !existingLayerMap?.has(lKey)) {
+          continue;
+        }
+        let tile = covMap.get(lKey);
+        if (!tile) {
+          const canvas = createTileCanvas();
+          const ctx = canvas.getContext('2d');
+          tile = {
+            tx,
+            ty,
+            coverage: new Float32Array(TILE_SIZE * TILE_SIZE),
+            canvas,
+            ctx,
+            imageData: null,
+          };
+          covMap.set(lKey, tile);
+          previewMap.set(lKey, canvas);
+        }
+        accumulateAirbrushDabsIntoTile(
+          tile,
+          TILE_SIZE,
+          stroke.settings.color,
+          stroke.settings.airbrushHardness,
+          stroke.settings.airbrushGrain,
+          dabs
+        );
+      }
+    }
   }
 
   private renderQuadraticStrokeSegment(
@@ -2316,10 +3321,12 @@ export class InfiniteCanvasEngine {
         baseRadius * Math.min(0.44, 0.26 * zoomOutSoftBoost)
       );
     } else if (stroke.tool === 'oil') {
+      // Oil renders continuous polylines rather than discrete stamps, so <=20px fine brushes
+      // can safely use a 2.2px chord floor without gaps while nearly halving per-segment work.
       stepDist = clamp(
-        baseRadius * Math.min(0.42, 0.25 * zoomOutSoftBoost),
-        1.2 * zoomOutSoftBoost,
-        Math.max(4.2 * zoomOutSoftBoost, baseRadius * 0.24)
+        baseRadius * Math.min(0.48, 0.32 * zoomOutSoftBoost),
+        2.2 * zoomOutSoftBoost,
+        Math.max(5.5 * zoomOutSoftBoost, baseRadius * 0.28)
       );
     } else if (stroke.tool === 'spray') {
       const baseAirStep =
@@ -2350,6 +3357,16 @@ export class InfiniteCanvasEngine {
       stroke.tool === 'pen' &&
       stroke.settings.penVariant === 'ink';
     const isEraser = !isCustomStamp && stroke.tool === 'eraser';
+    const isOil = !isCustomStamp && stroke.tool === 'oil' && stroke.oilState !== null;
+
+    if (isOil && stroke.oilState) {
+      stroke.oilState.batchCount = 0;
+      stroke.oilState.batchHasSheen = false;
+      stroke.oilState.batchMinX = Infinity;
+      stroke.oilState.batchMinY = Infinity;
+      stroke.oilState.batchMaxX = -Infinity;
+      stroke.oilState.batchMaxY = -Infinity;
+    }
 
     const stampBatch: StampDabSample[] | null = isCustomStamp ? [] : null;
     const pencilBatch: PencilDabSample[] | null = isPencil ? [] : null;
@@ -2575,8 +3592,15 @@ export class InfiniteCanvasEngine {
         stroke.lastDrawnPoint = {x, y};
         stroke.lastDrawnRadius = radius;
         stroke.lastDrawnOpacityFactor = opacityFactor;
-      } else if (stroke.tool === 'oil') {
-        this.advanceOilStroke(stroke, x, y, interpPressure, combinedTaper);
+      } else if (isOil) {
+        this.collectOilStep(
+          stroke,
+          x,
+          y,
+          interpPressure,
+          combinedTaper,
+          zoomOutSoftBoost
+        );
         stroke.lastDrawnPoint = {x, y};
       } else {
         this.stampDab(
@@ -2640,23 +3664,31 @@ export class InfiniteCanvasEngine {
       );
     }
 
-    // Flush batched smooth airbrush paint dabs (1 ctx lock & clip per tile per segment)
+    // Flush batched smooth airbrush paint dabs into 32-bit float coverage buffer
     if (airbrushBatch && airbrushBatch.length > 0 && batchMinX < batchMaxX) {
-      this.drawAcrossTiles(
-        stroke.layerId,
-        {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
-        stroke.activeHistory,
-        null,
-        (ctx) => {
-          this.airbrushRenderer.renderDabBatch(
-            ctx,
-            stroke.settings.color,
-            stroke.settings.airbrushHardness,
-            stroke.settings.airbrushGrain,
-            airbrushBatch
-          );
-        }
-      );
+      if (stroke.airbrushCoverageTiles) {
+        this.accumulateAirbrushBatch(
+          stroke,
+          {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
+          airbrushBatch
+        );
+      } else {
+        this.drawAcrossTiles(
+          stroke.layerId,
+          {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
+          stroke.activeHistory,
+          null,
+          (ctx) => {
+            this.airbrushRenderer.renderDabBatch(
+              ctx,
+              stroke.settings.color,
+              stroke.settings.airbrushHardness,
+              stroke.settings.airbrushGrain,
+              airbrushBatch
+            );
+          }
+        );
+      }
     }
 
     // Flush batched ink / eraser capsules (1 ctx lock & clip per tile per segment)
@@ -2702,6 +3734,12 @@ export class InfiniteCanvasEngine {
           }
         }
       );
+    }
+
+    // Flush batched oil polylines (1 ctx lock & clip per tile per segment)
+    if (isOil && stroke.oilState && stroke.oilState.batchCount > 0) {
+      this.flushOilBatch(stroke);
+      stroke.oilState.batchCount = 0;
     }
 
     if (sampled) {
@@ -3078,21 +4116,29 @@ export class InfiniteCanvasEngine {
           rotationRad:
             (stroke.airbrushDabCount * 2.399963229728653) % (Math.PI * 2),
         };
-        this.drawAcrossTiles(
-          layerId,
-          {minX: x - pad, minY: y - pad, maxX: x + pad, maxY: y + pad},
-          activeHistory,
-          null,
-          (ctx) => {
-            this.airbrushRenderer.renderDabBatch(
-              ctx,
-              settings.color,
-              settings.airbrushHardness,
-              settings.airbrushGrain,
-              [dab]
-            );
-          }
-        );
+        if (stroke.airbrushCoverageTiles) {
+          this.accumulateAirbrushBatch(
+            stroke,
+            {minX: x - pad, minY: y - pad, maxX: x + pad, maxY: y + pad},
+            [dab]
+          );
+        } else {
+          this.drawAcrossTiles(
+            layerId,
+            {minX: x - pad, minY: y - pad, maxX: x + pad, maxY: y + pad},
+            activeHistory,
+            null,
+            (ctx) => {
+              this.airbrushRenderer.renderDabBatch(
+                ctx,
+                settings.color,
+                settings.airbrushHardness,
+                settings.airbrushGrain,
+                [dab]
+              );
+            }
+          );
+        }
       }
       stroke.lastDrawnPoint = {x, y};
       stroke.lastDrawnRadius = effRadius;
@@ -3205,6 +4251,7 @@ export class InfiniteCanvasEngine {
     const drawW = writeMaxX - writeMinX;
     const drawH = writeMaxY - writeMinY;
 
+    const isAlphaLocked = this.alphaLockedLayerIds.has(layerId);
     this.drawAcrossTiles(
       layerId,
       {minX: writeMinX, minY: writeMinY, maxX: writeMaxX, maxY: writeMaxY},
@@ -3214,7 +4261,7 @@ export class InfiniteCanvasEngine {
         ctx.beginPath();
         ctx.rect(writeMinX, writeMinY, drawW, drawH);
         ctx.clip();
-        ctx.globalCompositeOperation = 'copy';
+        ctx.globalCompositeOperation = isAlphaLocked ? 'source-atop' : 'copy';
         ctx.drawImage(
           patchCanvas,
           srcX,
@@ -3313,8 +4360,16 @@ export class InfiniteCanvasEngine {
     }
 
     // Commit temporary semi-transparent ink stroke tiles onto actual layer tiles once
+    const isStrokeAlphaLocked = this.alphaLockedLayerIds.has(stroke.layerId);
     if (stroke.inkBufferTiles) {
+      const existingDestMap = isStrokeAlphaLocked
+        ? this.layerTiles.get(stroke.layerId) ?? null
+        : null;
       for (const [lKey, iTile] of stroke.inkBufferTiles.entries()) {
+        if (isStrokeAlphaLocked && !existingDestMap?.has(lKey)) {
+          releaseCanvasBackingStore(iTile);
+          continue;
+        }
         const {tx, ty} = parseTileLocalKey(lKey);
         this.snapshotTileForHistory(
           stroke.activeHistory,
@@ -3327,7 +4382,9 @@ export class InfiniteCanvasEngine {
         if (ctx) {
           ctx.save();
           ctx.globalAlpha = clamp(stroke.settings.opacity, 0.05, 1);
-          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalCompositeOperation = isStrokeAlphaLocked
+            ? 'source-atop'
+            : 'source-over';
           ctx.drawImage(iTile, 0, 0);
           ctx.restore();
         }
@@ -3338,7 +4395,14 @@ export class InfiniteCanvasEngine {
 
     // Commit temporary watercolor stroke tiles onto actual layer tiles once
     if (stroke.tool === 'watercolor' && stroke.watercolorTiles) {
+      const existingDestMap = isStrokeAlphaLocked
+        ? this.layerTiles.get(stroke.layerId) ?? null
+        : null;
       for (const [lKey, wTile] of stroke.watercolorTiles.entries()) {
+        if (isStrokeAlphaLocked && !existingDestMap?.has(lKey)) {
+          releaseCanvasBackingStore(wTile);
+          continue;
+        }
         const {tx, ty} = parseTileLocalKey(lKey);
         this.snapshotTileForHistory(
           stroke.activeHistory,
@@ -3351,13 +4415,69 @@ export class InfiniteCanvasEngine {
         if (ctx) {
           ctx.save();
           ctx.globalAlpha = clamp(stroke.settings.opacity, 0.08, 0.92);
-          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalCompositeOperation = isStrokeAlphaLocked
+            ? 'source-atop'
+            : 'source-over';
           ctx.drawImage(wTile, 0, 0);
           ctx.restore();
         }
         releaseCanvasBackingStore(wTile);
         this.activeStrokeDirtyTileKeys.add(lKey);
       }
+    }
+
+    // Commit 32-bit float airbrush coverage tiles onto actual layer tiles once
+    if (stroke.airbrushPreviewTiles) {
+      const existingDestMap = isStrokeAlphaLocked
+        ? this.layerTiles.get(stroke.layerId) ?? null
+        : null;
+      const activeMask = this.selectionMask;
+      const page = this.pageBounds;
+      for (const [lKey, aTile] of stroke.airbrushPreviewTiles.entries()) {
+        if (isStrokeAlphaLocked && !existingDestMap?.has(lKey)) {
+          releaseCanvasBackingStore(aTile);
+          continue;
+        }
+        const {tx, ty} = parseTileLocalKey(lKey);
+        this.snapshotTileForHistory(
+          stroke.activeHistory,
+          stroke.layerId,
+          tx,
+          ty
+        );
+        const destTile = this.getOrCreateTile(stroke.layerId, tx, ty);
+        const ctx = destTile.getContext('2d');
+        if (ctx) {
+          ctx.save();
+          if (page || activeMask) {
+            ctx.translate(-tx * TILE_SIZE, -ty * TILE_SIZE);
+            if (page) {
+              ctx.beginPath();
+              ctx.rect(0, 0, page.width, page.height);
+              ctx.clip();
+            }
+            if (activeMask) {
+              this.applyPolygonClip(ctx, activeMask.worldPoints);
+            }
+            ctx.translate(tx * TILE_SIZE, ty * TILE_SIZE);
+          }
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = isStrokeAlphaLocked
+            ? 'source-atop'
+            : 'source-over';
+          ctx.drawImage(aTile, 0, 0);
+          ctx.restore();
+        }
+        releaseCanvasBackingStore(aTile);
+        this.activeStrokeDirtyTileKeys.add(lKey);
+      }
+      stroke.airbrushPreviewTiles.clear();
+      stroke.airbrushCoverageTiles?.clear();
+    }
+
+    // Release per-stroke oil CPU pixel snapshot cache immediately on pen-up
+    if (stroke.oilSampleCache) {
+      stroke.oilSampleCache.clear();
     }
 
     // Keep strokeCompositeCache warm for rapid consecutive strokes & instant pen-up compositing
@@ -3370,6 +4490,9 @@ export class InfiniteCanvasEngine {
   public abortStroke(): void {
     const stroke = this.activeStroke;
     if (!stroke) return;
+    if (stroke.oilSampleCache) {
+      stroke.oilSampleCache.clear();
+    }
     if (stroke.inkBufferTiles) {
       for (const t of stroke.inkBufferTiles.values()) {
         releaseCanvasBackingStore(t);
@@ -3381,6 +4504,15 @@ export class InfiniteCanvasEngine {
         releaseCanvasBackingStore(t);
       }
       stroke.watercolorTiles.clear();
+    }
+    if (stroke.airbrushPreviewTiles) {
+      for (const t of stroke.airbrushPreviewTiles.values()) {
+        releaseCanvasBackingStore(t);
+      }
+      stroke.airbrushPreviewTiles.clear();
+    }
+    if (stroke.airbrushCoverageTiles) {
+      stroke.airbrushCoverageTiles.clear();
     }
     this.rollbackHistoryEntry(stroke.activeHistory);
     this.activeStroke = null;
@@ -4138,7 +5270,17 @@ export class InfiniteCanvasEngine {
 
   public updateSelectionTransform(nextTransform: SelectionTransform): void {
     if (!this.floatingTransform) return;
-    this.floatingTransform.transform = {...nextTransform};
+    this.floatingTransform.transform = {
+      ...nextTransform,
+      perspectiveCorners: nextTransform.perspectiveCorners
+        ? {
+            nw: {...nextTransform.perspectiveCorners.nw},
+            ne: {...nextTransform.perspectiveCorners.ne},
+            se: {...nextTransform.perspectiveCorners.se},
+            sw: {...nextTransform.perspectiveCorners.sw},
+          }
+        : null,
+    };
   }
 
   public commitSelectionTransform(): SelectionRegion | null {
@@ -4161,26 +5303,69 @@ export class InfiniteCanvasEngine {
     const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
     const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
 
-    for (const entry of ft.entries.values()) {
-      if (!entry.hasPixels) continue;
-      this.drawAcrossTiles(
-        entry.layerId,
-        commitBounds,
-        ft.historyEntry,
-        null,
-        (ctx) => {
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-          ctx.translate(ft.transform.centerX, ft.transform.centerY);
-          ctx.rotate(ft.transform.rotation);
-          ctx.scale(
-            ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
-            ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+    if (ft.transform.perspectiveCorners) {
+      const quad = ft.transform.perspectiveCorners;
+      for (const entry of ft.entries.values()) {
+        if (!entry.hasPixels) continue;
+        const warped = renderPerspectiveQuadToCanvas(
+          entry.sourceCanvas,
+          quad,
+          ft.transform.flipX,
+          ft.transform.flipY
+        );
+        if (!warped) continue;
+        try {
+          const wb = warped.bounds;
+          const warpBounds: WorldBounds = {
+            minX: wb.minX - 2,
+            minY: wb.minY - 2,
+            maxX: wb.maxX + 2,
+            maxY: wb.maxY + 2,
+          };
+          this.drawAcrossTiles(
+            entry.layerId,
+            warpBounds,
+            ft.historyEntry,
+            null,
+            (ctx) => {
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = 'high';
+              ctx.drawImage(
+                warped.canvas,
+                wb.minX,
+                wb.minY,
+                wb.maxX - wb.minX,
+                wb.maxY - wb.minY
+              );
+            },
+            true
           );
-          ctx.drawImage(entry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
-        },
-        true
-      );
+        } finally {
+          releaseCanvasBackingStore(warped.canvas);
+        }
+      }
+    } else {
+      for (const entry of ft.entries.values()) {
+        if (!entry.hasPixels) continue;
+        this.drawAcrossTiles(
+          entry.layerId,
+          commitBounds,
+          ft.historyEntry,
+          null,
+          (ctx) => {
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.translate(ft.transform.centerX, ft.transform.centerY);
+            ctx.rotate(ft.transform.rotation);
+            ctx.scale(
+              ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
+              ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+            );
+            ctx.drawImage(entry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
+          },
+          true
+        );
+      }
     }
 
     this.finalizeHistoryEntry(ft.historyEntry);
@@ -4217,8 +5402,98 @@ export class InfiniteCanvasEngine {
   }
 
   /**
+   * Exact O(W*H) circular binary morphological dilation or erosion via
+   * separable 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher).
+   */
+  private morphBinaryMask(
+    mask: Uint8Array,
+    w: number,
+    h: number,
+    radiusPx: number,
+    mode: 'dilate' | 'erode'
+  ): Uint8Array {
+    if (radiusPx <= 0 || w <= 0 || h <= 0) return mask;
+    const total = w * h;
+    const INF = 1e12;
+    const target = mode === 'dilate' ? 1 : 0;
+    const dt = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      dt[i] = mask[i] === target ? 0 : INF;
+    }
+
+    const maxDim = Math.max(w, h);
+    const f = new Float32Array(maxDim);
+    const v = new Int32Array(maxDim);
+    const z = new Float32Array(maxDim + 1);
+
+    const dt1d = (n: number, out: Float32Array, offset: number, stride: number) => {
+      let k = 0;
+      v[0] = 0;
+      z[0] = -INF;
+      z[1] = INF;
+      for (let q = 1; q < n; q++) {
+        const fq = f[q];
+        if (fq >= INF) continue;
+        let s = ((fq + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+        while (k > 0 && s <= z[k]) {
+          k--;
+          s = ((fq + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+        }
+        if (f[v[k]] >= INF) {
+          v[k] = q;
+          z[k] = -INF;
+          z[k + 1] = INF;
+        } else {
+          k++;
+          v[k] = q;
+          z[k] = s;
+          z[k + 1] = INF;
+        }
+      }
+      if (f[v[0]] >= INF) {
+        for (let q = 0; q < n; q++) {
+          out[offset + q * stride] = INF;
+        }
+        return;
+      }
+      let p = 0;
+      for (let q = 0; q < n; q++) {
+        while (z[p + 1] < q) p++;
+        const dq = q - v[p];
+        out[offset + q * stride] = dq * dq + f[v[p]];
+      }
+    };
+
+    // Row pass
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) f[x] = dt[row + x];
+      dt1d(w, dt, row, 1);
+    }
+    // Column pass
+    for (let x = 0; x < w; x++) {
+      for (let y = 0; y < h; y++) f[y] = dt[y * w + x];
+      dt1d(h, dt, x, w);
+    }
+
+    const out = new Uint8Array(total);
+    const r2 = radiusPx * radiusPx + 0.25;
+    if (mode === 'dilate') {
+      for (let i = 0; i < total; i++) {
+        out[i] = dt[i] <= r2 ? 1 : 0;
+      }
+    } else {
+      for (let i = 0; i < total; i++) {
+        out[i] = dt[i] > r2 ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  /**
    * Safe bounded scanline flood fill in infinite canvas space.
    * Uses the visible viewport + margin as boundary so unbounded fills never hang.
+   * Supports morphological gap closing (0..10px) and post-fill region expand/contract (-3..+5px).
    */
   public floodFill(
     layerId: LayerId,
@@ -4228,7 +5503,11 @@ export class InfiniteCanvasEngine {
     camera: CameraState,
     color: string,
     opacity: number,
-    tolerance: number
+    tolerance: number,
+    options?: {
+      gapClosePx?: number;
+      expandPx?: number;
+    }
   ): boolean {
     if (this.activeStroke) {
       this.endStroke();
@@ -4306,12 +5585,14 @@ export class InfiniteCanvasEngine {
       Math.abs(sb - fillRgb.b) <= 2 &&
       Math.abs(sa - fillA) <= 2
     ) {
+      releaseCanvasBackingStore(workCanvas);
       return false;
     }
 
     const tol = clamp(tolerance, 0, 120) * 2.55;
-    const visited = new Uint8Array(gridW * gridH);
-    const filled = new Uint8Array(gridW * gridH);
+    const totalPixels = gridW * gridH;
+    const visited = new Uint8Array(totalPixels);
+    const filled = new Uint8Array(totalPixels);
 
     const matchesTarget = (pixelOffset: number): boolean => {
       const idx = pixelOffset * 4;
@@ -4328,6 +5609,42 @@ export class InfiniteCanvasEngine {
       return dr <= tol && dg <= tol && db <= tol && da <= tol + 24;
     };
 
+    // Optional morphological gap closing on barrier mask before flood fill
+    const gapClosePx = clamp(Math.round(options?.gapClosePx ?? 0), 0, 10);
+    let closedBarrier: Uint8Array | null = null;
+    if (gapClosePx > 0) {
+      const barrier = new Uint8Array(totalPixels);
+      for (let i = 0; i < totalPixels; i++) {
+        barrier[i] = matchesTarget(i) ? 0 : 1;
+      }
+      const closeRadius = Math.max(1, Math.ceil(gapClosePx * 0.5 * scale));
+      const dilated = this.morphBinaryMask(
+        barrier,
+        gridW,
+        gridH,
+        closeRadius,
+        'dilate'
+      );
+      closedBarrier = this.morphBinaryMask(
+        dilated,
+        gridW,
+        gridH,
+        closeRadius,
+        'erode'
+      );
+      // Keep the clicked seed pixel passable if it originally matched target
+      const seedOffset = sy * gridW + sx;
+      if (barrier[seedOffset] === 0) {
+        closedBarrier[seedOffset] = 0;
+      }
+    }
+
+    const canFillPixel = (pixelOffset: number): boolean => {
+      if (visited[pixelOffset]) return false;
+      if (closedBarrier && closedBarrier[pixelOffset]) return false;
+      return matchesTarget(pixelOffset);
+    };
+
     // Fast iterative scanline flood fill
     const stack: number[] = [sx, sy];
     let filledCount = 0;
@@ -4335,9 +5652,9 @@ export class InfiniteCanvasEngine {
     while (stack.length > 0) {
       const cy = stack.pop()!;
       let cx = stack.pop()!;
-      let rowOffset = cy * gridW;
+      const rowOffset = cy * gridW;
 
-      while (cx >= 0 && !visited[rowOffset + cx] && matchesTarget(rowOffset + cx)) {
+      while (cx >= 0 && canFillPixel(rowOffset + cx)) {
         cx--;
       }
       cx++;
@@ -4345,11 +5662,7 @@ export class InfiniteCanvasEngine {
       let spanAbove = false;
       let spanBelow = false;
 
-      while (
-        cx < gridW &&
-        !visited[rowOffset + cx] &&
-        matchesTarget(rowOffset + cx)
-      ) {
+      while (cx < gridW && canFillPixel(rowOffset + cx)) {
         const idx = rowOffset + cx;
         visited[idx] = 1;
         filled[idx] = 1;
@@ -4357,7 +5670,7 @@ export class InfiniteCanvasEngine {
 
         if (cy > 0) {
           const upIdx = idx - gridW;
-          const upMatch = !visited[upIdx] && matchesTarget(upIdx);
+          const upMatch = canFillPixel(upIdx);
           if (!spanAbove && upMatch) {
             stack.push(cx, cy - 1);
             spanAbove = true;
@@ -4367,7 +5680,7 @@ export class InfiniteCanvasEngine {
         }
         if (cy < gridH - 1) {
           const downIdx = idx + gridW;
-          const downMatch = !visited[downIdx] && matchesTarget(downIdx);
+          const downMatch = canFillPixel(downIdx);
           if (!spanBelow && downMatch) {
             stack.push(cx, cy + 1);
             spanBelow = true;
@@ -4379,9 +5692,26 @@ export class InfiniteCanvasEngine {
       }
     }
 
+    releaseCanvasBackingStore(workCanvas);
     if (filledCount === 0) return false;
 
-    // 1px fringe dilation to eliminate anti-aliasing seams against line art
+    // Post-fill region expansion / contraction (-3..+5px, default +1px eliminates AA seams)
+    const rawExpand = clamp(Math.round(options?.expandPx ?? 1), -3, 5);
+    let finalMask: Uint8Array = filled;
+    if (rawExpand > 0) {
+      const expRadius = Math.max(1, Math.round(rawExpand * scale));
+      finalMask = this.morphBinaryMask(filled, gridW, gridH, expRadius, 'dilate');
+    } else if (rawExpand < 0) {
+      const erodeRadius = Math.max(1, Math.round(Math.abs(rawExpand) * scale));
+      finalMask = this.morphBinaryMask(
+        filled,
+        gridW,
+        gridH,
+        erodeRadius,
+        'erode'
+      );
+    }
+
     const maskCanvas = document.createElement('canvas');
     maskCanvas.width = gridW;
     maskCanvas.height = gridH;
@@ -4389,29 +5719,20 @@ export class InfiniteCanvasEngine {
     const outImg = mCtx.createImageData(gridW, gridH);
     const out = outImg.data;
 
-    for (let y = 0; y < gridH; y++) {
-      const row = y * gridW;
-      for (let x = 0; x < gridW; x++) {
-        const i = row + x;
-        let on = filled[i] === 1;
-        if (!on) {
-          if (
-            (x > 0 && filled[i - 1]) ||
-            (x < gridW - 1 && filled[i + 1]) ||
-            (y > 0 && filled[i - gridW]) ||
-            (y < gridH - 1 && filled[i + gridW])
-          ) {
-            on = true;
-          }
-        }
-        if (on) {
-          const p = i * 4;
-          out[p] = fillRgb.r;
-          out[p + 1] = fillRgb.g;
-          out[p + 2] = fillRgb.b;
-          out[p + 3] = fillA;
-        }
+    let anyFinalPixel = false;
+    for (let i = 0; i < totalPixels; i++) {
+      if (finalMask[i]) {
+        anyFinalPixel = true;
+        const p = i * 4;
+        out[p] = fillRgb.r;
+        out[p + 1] = fillRgb.g;
+        out[p + 2] = fillRgb.b;
+        out[p + 3] = fillA;
       }
+    }
+    if (!anyFinalPixel) {
+      releaseCanvasBackingStore(maskCanvas);
+      return false;
     }
     mCtx.putImageData(outImg, 0, 0);
 
@@ -4426,8 +5747,504 @@ export class InfiniteCanvasEngine {
         ctx.drawImage(maskCanvas, minX, minY, worldW, worldH);
       }
     );
+    releaseCanvasBackingStore(maskCanvas);
     this.finalizeHistoryEntry(entry);
     return true;
+  }
+
+  /**
+   * Begins a non-destructive real-canvas live preview session for color adjustments
+   * or finishing filters on one or more raster layers (supports single, multi-select, and folder targets).
+   */
+  public beginLayerAdjustmentSession(
+    layerIdsInput: LayerId | readonly LayerId[]
+  ): {
+    ok: boolean;
+    histogram: number[];
+    rawHistogramBins: number[];
+    hasSelection: boolean;
+    affectedLayerCount: number;
+    reason?: string;
+  } {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+    if (this.layerAdjustmentSession) {
+      this.cancelLayerAdjustmentSession();
+    }
+
+    const requestedIds = Array.from(
+      new Set(Array.isArray(layerIdsInput) ? layerIdsInput : [layerIdsInput])
+    );
+    const hasSelection = Boolean(
+      this.selectionMask && this.selectionMask.worldPoints.length >= 3
+    );
+
+    const targets = new Map<
+      LayerId,
+      {
+        originalTiles: Map<string, HTMLCanvasElement>;
+        previewTiles: Map<string, HTMLCanvasElement>;
+        minTx: number;
+        maxTx: number;
+        minTy: number;
+        maxTy: number;
+      }
+    >();
+
+    const histBins = new Uint32Array(256);
+    const activeMask = hasSelection ? this.selectionMask : null;
+    const histScratch = activeMask ? createTileCanvas() : null;
+    const histScratchCtx = histScratch
+      ? histScratch.getContext('2d', {willReadFrequently: true})
+      : null;
+
+    for (const layerId of requestedIds) {
+      const layerMap = this.layerTiles.get(layerId);
+      if (!layerMap || layerMap.size === 0) continue;
+
+      const originalTiles = new Map<string, HTMLCanvasElement>();
+      const previewTiles = new Map<string, HTMLCanvasElement>();
+      let minTx = Infinity;
+      let maxTx = -Infinity;
+      let minTy = Infinity;
+      let maxTy = -Infinity;
+
+      for (const [lKey, tile] of layerMap.entries()) {
+        const {tx, ty} = parseTileLocalKey(lKey);
+        if (tx < minTx) minTx = tx;
+        if (tx > maxTx) maxTx = tx;
+        if (ty < minTy) minTy = ty;
+        if (ty > maxTy) maxTy = ty;
+
+        const origClone = cloneTileCanvas(tile);
+        const previewClone = cloneTileCanvas(tile);
+        originalTiles.set(lKey, origClone);
+        previewTiles.set(lKey, previewClone);
+
+        const tileBounds: WorldBounds = {
+          minX: tx * TILE_SIZE,
+          minY: ty * TILE_SIZE,
+          maxX: (tx + 1) * TILE_SIZE,
+          maxY: (ty + 1) * TILE_SIZE,
+        };
+        if (activeMask) {
+          if (boundsIntersect(tileBounds, activeMask.bounds) && histScratchCtx) {
+            histScratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+            histScratchCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+            histScratchCtx.save();
+            histScratchCtx.translate(-tx * TILE_SIZE, -ty * TILE_SIZE);
+            this.applyPolygonClip(histScratchCtx, activeMask.worldPoints);
+            histScratchCtx.drawImage(origClone, tx * TILE_SIZE, ty * TILE_SIZE);
+            histScratchCtx.restore();
+            const data = histScratchCtx.getImageData(
+              0,
+              0,
+              TILE_SIZE,
+              TILE_SIZE
+            ).data;
+            accumulateLuminanceHistogram(data, histBins);
+          }
+        } else {
+          const oCtx = origClone.getContext('2d', {willReadFrequently: true});
+          if (oCtx) {
+            const data = oCtx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
+            accumulateLuminanceHistogram(data, histBins);
+          }
+        }
+      }
+
+      if (originalTiles.size > 0) {
+        targets.set(layerId, {
+          originalTiles,
+          previewTiles,
+          minTx,
+          maxTx,
+          minTy,
+          maxTy,
+        });
+      }
+    }
+
+    if (histScratch) {
+      releaseCanvasBackingStore(histScratch);
+    }
+
+    if (targets.size === 0) {
+      return {
+        ok: false,
+        histogram: new Array<number>(256).fill(0),
+        rawHistogramBins: new Array<number>(256).fill(0),
+        hasSelection,
+        affectedLayerCount: 0,
+        reason:
+          requestedIds.length > 1
+            ? '選択対象に描画内容のあるレイヤーがありません'
+            : '選択レイヤーに描画内容がありません',
+      };
+    }
+
+    this.layerAdjustmentSession = {
+      targets,
+      compareOriginal: false,
+      hasSelectionClip: hasSelection,
+    };
+    this.invalidateCompositeCache();
+
+    return {
+      ok: true,
+      histogram: normalizeHistogramBins(histBins),
+      rawHistogramBins: Array.from(histBins),
+      hasSelection,
+      affectedLayerCount: targets.size,
+    };
+  }
+
+  /**
+   * Recomputes the non-destructive preview tiles from the immutable original snapshots
+   * across all target layers in the active adjustment session.
+   */
+  public updateLayerAdjustmentPreview(spec: LayerAdjustmentSpec): boolean {
+    const session = this.layerAdjustmentSession;
+    if (!session) return false;
+
+    const activeMask =
+      this.selectionMask && this.selectionMask.worldPoints.length >= 3
+        ? this.selectionMask
+        : null;
+    const page = this.pageBounds;
+
+    if (spec.type === 'gaussian-blur') {
+      const radius = Math.max(0.5, Math.min(30, spec.params.radius));
+      const pad = Math.ceil(radius * 1.6) + 4;
+
+      for (const target of session.targets.values()) {
+        let worldMinX = target.minTx * TILE_SIZE - pad;
+        let worldMinY = target.minTy * TILE_SIZE - pad;
+        let worldMaxX = (target.maxTx + 1) * TILE_SIZE + pad;
+        let worldMaxY = (target.maxTy + 1) * TILE_SIZE + pad;
+
+        if (activeMask) {
+          worldMinX = Math.max(
+            worldMinX,
+            Math.floor(activeMask.bounds.minX) - pad
+          );
+          worldMinY = Math.max(
+            worldMinY,
+            Math.floor(activeMask.bounds.minY) - pad
+          );
+          worldMaxX = Math.min(
+            worldMaxX,
+            Math.ceil(activeMask.bounds.maxX) + pad
+          );
+          worldMaxY = Math.min(
+            worldMaxY,
+            Math.ceil(activeMask.bounds.maxY) + pad
+          );
+        }
+        if (page) {
+          worldMinX = Math.max(0, worldMinX);
+          worldMinY = Math.max(0, worldMinY);
+          worldMaxX = Math.min(page.width, worldMaxX);
+          worldMaxY = Math.min(page.height, worldMaxY);
+        }
+
+        const worldW = Math.max(1, Math.ceil(worldMaxX - worldMinX));
+        const worldH = Math.max(1, Math.ceil(worldMaxY - worldMinY));
+        const maxWorkDim = 2560;
+        const scale = Math.min(1, maxWorkDim / Math.max(worldW, worldH));
+        const workW = Math.max(1, Math.round(worldW * scale));
+        const workH = Math.max(1, Math.round(worldH * scale));
+
+        const workCanvas = document.createElement('canvas');
+        workCanvas.width = workW;
+        workCanvas.height = workH;
+        const wCtx = workCanvas.getContext('2d', {willReadFrequently: true});
+        if (!wCtx) {
+          releaseCanvasBackingStore(workCanvas);
+          continue;
+        }
+
+        wCtx.save();
+        wCtx.scale(scale, scale);
+        wCtx.translate(-worldMinX, -worldMinY);
+        for (const [lKey, origTile] of target.originalTiles.entries()) {
+          const {tx, ty} = parseTileLocalKey(lKey);
+          wCtx.drawImage(origTile, tx * TILE_SIZE, ty * TILE_SIZE);
+        }
+        wCtx.restore();
+
+        const img = wCtx.getImageData(0, 0, workW, workH);
+        applyPremultipliedSeparableGaussianBlur(
+          img.data,
+          workW,
+          workH,
+          radius * scale
+        );
+        wCtx.putImageData(img, 0, 0);
+
+        const minTx = Math.floor(worldMinX / TILE_SIZE);
+        const maxTx = Math.floor(
+          Math.max(worldMinX, worldMaxX - 0.001) / TILE_SIZE
+        );
+        const minTy = Math.floor(worldMinY / TILE_SIZE);
+        const maxTy = Math.floor(
+          Math.max(worldMinY, worldMaxY - 0.001) / TILE_SIZE
+        );
+        const touchedKeys = new Set<string>();
+
+        for (let ty = minTy; ty <= maxTy; ty++) {
+          for (let tx = minTx; tx <= maxTx; tx++) {
+            const lKey = tileLocalKey(tx, ty);
+            const tileBounds: WorldBounds = {
+              minX: tx * TILE_SIZE,
+              minY: ty * TILE_SIZE,
+              maxX: (tx + 1) * TILE_SIZE,
+              maxY: (ty + 1) * TILE_SIZE,
+            };
+            if (activeMask && !boundsIntersect(tileBounds, activeMask.bounds)) {
+              const origTile = target.originalTiles.get(lKey);
+              if (origTile) {
+                touchedKeys.add(lKey);
+                let dest = target.previewTiles.get(lKey);
+                if (!dest) {
+                  dest = createTileCanvas();
+                  target.previewTiles.set(lKey, dest);
+                }
+                const dCtx = dest.getContext('2d');
+                if (dCtx) {
+                  dCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+                  dCtx.drawImage(origTile, 0, 0);
+                }
+              }
+              continue;
+            }
+
+            touchedKeys.add(lKey);
+            let dest = target.previewTiles.get(lKey);
+            if (!dest) {
+              dest = createTileCanvas();
+              target.previewTiles.set(lKey, dest);
+            }
+            const dCtx = dest.getContext('2d');
+            if (!dCtx) continue;
+
+            dCtx.setTransform(1, 0, 0, 1, 0, 0);
+            dCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+            const origTile = target.originalTiles.get(lKey);
+
+            if (activeMask) {
+              if (origTile) {
+                dCtx.drawImage(origTile, 0, 0);
+              }
+              dCtx.save();
+              dCtx.translate(-tx * TILE_SIZE, -ty * TILE_SIZE);
+              if (page) {
+                dCtx.beginPath();
+                dCtx.rect(0, 0, page.width, page.height);
+                dCtx.clip();
+              }
+              this.applyPolygonClip(dCtx, activeMask.worldPoints);
+              dCtx.clearRect(
+                tx * TILE_SIZE,
+                ty * TILE_SIZE,
+                TILE_SIZE,
+                TILE_SIZE
+              );
+              dCtx.imageSmoothingEnabled = true;
+              dCtx.drawImage(workCanvas, worldMinX, worldMinY, worldW, worldH);
+              dCtx.restore();
+            } else {
+              dCtx.save();
+              dCtx.translate(-tx * TILE_SIZE, -ty * TILE_SIZE);
+              if (page) {
+                dCtx.beginPath();
+                dCtx.rect(0, 0, page.width, page.height);
+                dCtx.clip();
+              }
+              dCtx.imageSmoothingEnabled = true;
+              dCtx.drawImage(workCanvas, worldMinX, worldMinY, worldW, worldH);
+              dCtx.restore();
+            }
+          }
+        }
+
+        // Restore any original tiles outside blur range & drop stale extra tiles
+        for (const [lKey, tile] of Array.from(target.previewTiles.entries())) {
+          if (touchedKeys.has(lKey)) continue;
+          const origTile = target.originalTiles.get(lKey);
+          if (origTile) {
+            const dCtx = tile.getContext('2d');
+            if (dCtx) {
+              dCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+              dCtx.drawImage(origTile, 0, 0);
+            }
+          } else {
+            releaseCanvasBackingStore(tile);
+            target.previewTiles.delete(lKey);
+          }
+        }
+
+        releaseCanvasBackingStore(workCanvas);
+      }
+
+      this.invalidateCompositeCache();
+      return true;
+    }
+
+    // Point-wise adjustment (HSL / Tone Curve / Levels / Line Extract): per-tile fast path across all target layers
+    const tempTile = activeMask ? createTileCanvas() : null;
+    const tempCtx = tempTile ? tempTile.getContext('2d') : null;
+
+    for (const target of session.targets.values()) {
+      for (const [lKey, tile] of Array.from(target.previewTiles.entries())) {
+        if (!target.originalTiles.has(lKey)) {
+          releaseCanvasBackingStore(tile);
+          target.previewTiles.delete(lKey);
+        }
+      }
+
+      for (const [lKey, origTile] of target.originalTiles.entries()) {
+        const {tx, ty} = parseTileLocalKey(lKey);
+        let dest = target.previewTiles.get(lKey);
+        if (!dest) {
+          dest = createTileCanvas();
+          target.previewTiles.set(lKey, dest);
+        }
+        const dCtx = dest.getContext('2d');
+        const oCtx = origTile.getContext('2d', {willReadFrequently: true});
+        if (!dCtx || !oCtx) continue;
+
+        const tileBounds: WorldBounds = {
+          minX: tx * TILE_SIZE,
+          minY: ty * TILE_SIZE,
+          maxX: (tx + 1) * TILE_SIZE,
+          maxY: (ty + 1) * TILE_SIZE,
+        };
+        if (activeMask && !boundsIntersect(tileBounds, activeMask.bounds)) {
+          dCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+          dCtx.drawImage(origTile, 0, 0);
+          continue;
+        }
+
+        const img = oCtx.getImageData(0, 0, TILE_SIZE, TILE_SIZE);
+        applyPointAdjustmentToRgba(img.data, spec);
+
+        if (activeMask && tempTile && tempCtx) {
+          tempCtx.putImageData(img, 0, 0);
+          dCtx.setTransform(1, 0, 0, 1, 0, 0);
+          dCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+          dCtx.drawImage(origTile, 0, 0);
+          dCtx.save();
+          dCtx.translate(-tx * TILE_SIZE, -ty * TILE_SIZE);
+          this.applyPolygonClip(dCtx, activeMask.worldPoints);
+          dCtx.clearRect(
+            tx * TILE_SIZE,
+            ty * TILE_SIZE,
+            TILE_SIZE,
+            TILE_SIZE
+          );
+          dCtx.drawImage(tempTile, tx * TILE_SIZE, ty * TILE_SIZE);
+          dCtx.restore();
+        } else {
+          dCtx.putImageData(img, 0, 0);
+        }
+      }
+    }
+
+    if (tempTile) {
+      releaseCanvasBackingStore(tempTile);
+    }
+
+    this.invalidateCompositeCache();
+    return true;
+  }
+
+  public setLayerAdjustmentCompareOriginal(compareOriginal: boolean): void {
+    if (!this.layerAdjustmentSession) return;
+    if (this.layerAdjustmentSession.compareOriginal === compareOriginal) return;
+    this.layerAdjustmentSession.compareOriginal = compareOriginal;
+    this.invalidateCompositeCache();
+  }
+
+  /**
+   * Commits the current live adjustment preview across all target layers as ONE atomic Undo step.
+   */
+  public commitLayerAdjustmentSession(): boolean {
+    const session = this.layerAdjustmentSession;
+    if (!session) return false;
+    this.layerAdjustmentSession = null;
+
+    const entry: HistoryEntry = {tiles: new Map()};
+
+    for (const [layerId, target] of session.targets.entries()) {
+      const {originalTiles, previewTiles} = target;
+      const layerMap = this.ensureLayerMap(layerId);
+      const allKeys = new Set<string>([
+        ...originalTiles.keys(),
+        ...previewTiles.keys(),
+      ]);
+
+      for (const lKey of allKeys) {
+        const {tx, ty} = parseTileLocalKey(lKey);
+        this.snapshotTileForHistory(entry, layerId, tx, ty);
+        const nextTile = previewTiles.get(lKey);
+        const prevTile = layerMap.get(lKey);
+        if (nextTile) {
+          if (prevTile && prevTile !== nextTile) {
+            releaseCanvasBackingStore(prevTile);
+          }
+          layerMap.set(lKey, nextTile);
+        } else if (prevTile) {
+          releaseCanvasBackingStore(prevTile);
+          layerMap.delete(lKey);
+        }
+        this.dirtyTileKeys.add(historyTileKey(layerId, tx, ty));
+      }
+
+      for (const t of originalTiles.values()) {
+        releaseCanvasBackingStore(t);
+      }
+      originalTiles.clear();
+      previewTiles.clear();
+    }
+    session.targets.clear();
+
+    this.finalizeHistoryEntry(entry);
+    this.invalidateCompositeCache();
+    if (this.dirtyTileKeys.size > 0 && this.persistTimer === null) {
+      this.schedulePersist();
+    }
+    return true;
+  }
+
+  public cancelLayerAdjustmentSession(): void {
+    const session = this.layerAdjustmentSession;
+    if (!session) return;
+    this.layerAdjustmentSession = null;
+    for (const target of session.targets.values()) {
+      for (const t of target.originalTiles.values()) {
+        releaseCanvasBackingStore(t);
+      }
+      for (const t of target.previewTiles.values()) {
+        releaseCanvasBackingStore(t);
+      }
+      target.originalTiles.clear();
+      target.previewTiles.clear();
+    }
+    session.targets.clear();
+    this.invalidateCompositeCache();
+  }
+
+  private getEffectiveLayerTileMap(
+    layerId: LayerId
+  ): Map<string, HTMLCanvasElement> | undefined {
+    const adj = this.layerAdjustmentSession;
+    if (adj && !adj.compareOriginal) {
+      const target = adj.targets.get(layerId);
+      if (target) return target.previewTiles;
+    }
+    return this.layerTiles.get(layerId);
   }
 
   /**
@@ -4490,17 +6307,36 @@ export class InfiniteCanvasEngine {
     wCtx.translate(-minX, -minY);
 
     if (referenceMode === 'all') {
-      for (const layer of layers) {
-        if (!layer.visible || layer.opacity <= 0) continue;
-        const tileMap = this.layerTiles.get(layer.id);
-        if (!tileMap || tileMap.size === 0) continue;
-        wCtx.save();
-        wCtx.globalAlpha = layer.opacity;
-        this.drawTileMapSeamless(wCtx, tileMap, tileRange, {
-          maxStitchDim: 3072,
-          desiredScreenScale: scale,
+      const tempPool: HTMLCanvasElement[] = [];
+      try {
+        this.compositeLayerTree({
+          destCtx: wCtx,
+          canvasW: gridW,
+          canvasH: gridH,
+          layers,
+          parentId: '',
+          applyTransform: (c) => {
+            c.setTransform(scale, 0, 0, scale, -minX * scale, -minY * scale);
+          },
+          renderLayerContent: (c, layer, opacity, compositeOp) => {
+            const tileMap = this.layerTiles.get(layer.id);
+            if (!tileMap || tileMap.size === 0) return;
+            c.save();
+            c.globalAlpha = opacity;
+            c.globalCompositeOperation = compositeOp;
+            this.drawTileMapSeamless(c, tileMap, tileRange, {
+              maxStitchDim: 3072,
+              desiredScreenScale: scale,
+            });
+            c.restore();
+          },
+          tileRange,
+          ephemeralPool: tempPool,
         });
-        wCtx.restore();
+      } finally {
+        for (const sc of tempPool) {
+          releaseCanvasBackingStore(sc);
+        }
       }
     } else {
       const layerMap = this.layerTiles.get(layerId);
@@ -5069,8 +6905,9 @@ export class InfiniteCanvasEngine {
     ctx.fillStyle = page ? '#E4E4E7' : backgroundColor;
     ctx.fillRect(0, 0, vw, vh);
 
+    const flipX = camera.flipHorizontal ? -1 : 1;
     ctx.translate(vw / 2, vh / 2);
-    ctx.scale(camera.zoom, camera.zoom);
+    ctx.scale(flipX * camera.zoom, camera.zoom);
     ctx.rotate(camera.rotation);
     ctx.translate(-camera.x, -camera.y);
 
@@ -5300,6 +7137,242 @@ export class InfiniteCanvasEngine {
     this.activeStrokeDirtyTileKeys.clear();
   }
 
+  private acquireCompositeScratch(
+    w: number,
+    h: number,
+    ephemeralPool?: HTMLCanvasElement[]
+  ): HTMLCanvasElement {
+    const safeW = Math.max(1, Math.round(w));
+    const safeH = Math.max(1, Math.round(h));
+    if (ephemeralPool) {
+      const c = document.createElement('canvas');
+      c.width = safeW;
+      c.height = safeH;
+      ephemeralPool.push(c);
+      return c;
+    }
+    let c = this.compositeScratchPool.pop();
+    if (!c) {
+      c = document.createElement('canvas');
+    }
+    if (c.width !== safeW || c.height !== safeH) {
+      c.width = safeW;
+      c.height = safeH;
+    }
+    return c;
+  }
+
+  private releaseCompositeScratch(
+    canvas: HTMLCanvasElement,
+    ephemeralPool?: HTMLCanvasElement[]
+  ): void {
+    if (ephemeralPool) {
+      // Ephemeral canvases are released in the caller's finally block
+      return;
+    }
+    if (this.compositeScratchPool.length < 8) {
+      this.compositeScratchPool.push(canvas);
+    } else {
+      releaseCanvasBackingStore(canvas);
+    }
+  }
+
+  /**
+   * Unified multi-level recursive layer/folder compositor shared by live viewport
+   * rendering, PNG/JPEG exports, thumbnails, eyedropper, closed-region fill, and folder merge.
+   *
+   * Rules (strictly aligned with Qt ShiroBook):
+   * - Groups consecutive `clipToBelow === true` siblings onto the preceding base sibling
+   *   (the bottom-most element inside a folder NEVER clips outside its folder).
+   * - Hidden or opacity<=0 folders skip their entire subtree.
+   * - Fast path: a normal folder (`blendMode === 'normal' && opacity >= 0.999`) with no
+   *   clipped children renders directly to `destCtx` with ZERO temporary canvas allocation.
+   * - Non-normal / semi-transparent folders and clipping groups render to transparent
+   *   offscreen scratch canvases, apply `destination-in` with the base alpha mask for
+   *   clipped groups, and composite onto `destCtx` with the base/folder blend mode & opacity.
+   */
+  private compositeLayerTree(params: {
+    destCtx: CanvasRenderingContext2D;
+    canvasW: number;
+    canvasH: number;
+    layers: readonly LayerConfig[];
+    parentId: string;
+    applyTransform: (ctx: CanvasRenderingContext2D) => void;
+    renderLayerContent: (
+      ctx: CanvasRenderingContext2D,
+      layer: LayerConfig,
+      opacity: number,
+      compositeOp: GlobalCompositeOperation
+    ) => void;
+    tileRange: {minTx: number; maxTx: number; minTy: number; maxTy: number};
+    ephemeralPool?: HTMLCanvasElement[];
+    includeLayerPredicate?: (layer: LayerConfig) => boolean;
+  }): void {
+    const {
+      destCtx,
+      canvasW,
+      canvasH,
+      layers,
+      parentId,
+      applyTransform,
+      renderLayerContent,
+      ephemeralPool,
+      includeLayerPredicate,
+    } = params;
+
+    const siblings = layers.filter(
+      (l) => (l.parentFolderId ?? '') === parentId
+    );
+    if (siblings.length === 0) return;
+
+    const renderIsolatedNode = (
+      node: LayerConfig,
+      targetCtx: CanvasRenderingContext2D,
+      opacity: number,
+      compositeOp: GlobalCompositeOperation
+    ): void => {
+      if (!node.isFolder) {
+        if (includeLayerPredicate && !includeLayerPredicate(node)) return;
+        targetCtx.save();
+        applyTransform(targetCtx);
+        renderLayerContent(targetCtx, node, opacity, compositeOp);
+        targetCtx.restore();
+        return;
+      }
+
+      // Fast path for normal opaque pass-through folder when compositing with normal op & opacity 1
+      if (compositeOp === 'source-over' && opacity >= 0.999) {
+        this.compositeLayerTree({
+          ...params,
+          destCtx: targetCtx,
+          parentId: node.id,
+        });
+        return;
+      }
+
+      const folderCanvas = this.acquireCompositeScratch(
+        canvasW,
+        canvasH,
+        ephemeralPool
+      );
+      const fCtx = folderCanvas.getContext('2d');
+      if (fCtx) {
+        fCtx.setTransform(1, 0, 0, 1, 0, 0);
+        fCtx.clearRect(0, 0, canvasW, canvasH);
+        this.compositeLayerTree({
+          ...params,
+          destCtx: fCtx,
+          parentId: node.id,
+        });
+
+        targetCtx.save();
+        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+        targetCtx.globalAlpha = opacity;
+        targetCtx.globalCompositeOperation = compositeOp;
+        targetCtx.drawImage(folderCanvas, 0, 0);
+        targetCtx.restore();
+      }
+      this.releaseCompositeScratch(folderCanvas, ephemeralPool);
+    };
+
+    let idx = 0;
+    while (idx < siblings.length) {
+      const base = siblings[idx];
+      let groupEnd = idx + 1;
+      // Collect consecutive clipToBelow siblings attached to this base
+      while (groupEnd < siblings.length && siblings[groupEnd].clipToBelow) {
+        groupEnd += 1;
+      }
+
+      const hasClippedChildren = groupEnd > idx + 1;
+
+      if (!base.visible || base.opacity <= 0) {
+        // Hidden base hides its clipped children as well
+        idx = groupEnd;
+        continue;
+      }
+
+      const baseOp = layerBlendModeToCompositeOp(base.blendMode);
+      const baseOpacity = clamp(base.opacity, 0, 1);
+
+      if (!hasClippedChildren) {
+        renderIsolatedNode(base, destCtx, baseOpacity, baseOp);
+        idx = groupEnd;
+        continue;
+      }
+
+      // Check if any clipped child is actually visible; if none, skip clipping offscreen overhead!
+      let hasVisibleClipped = false;
+      for (let c = idx + 1; c < groupEnd; c++) {
+        const child = siblings[c];
+        if (child.visible && child.opacity > 0) {
+          hasVisibleClipped = true;
+          break;
+        }
+      }
+      if (!hasVisibleClipped) {
+        renderIsolatedNode(base, destCtx, baseOpacity, baseOp);
+        idx = groupEnd;
+        continue;
+      }
+
+      // Clipping group: render base into transparent offscreen baseCanvas, composite clipped children
+      // onto groupCanvas with their own blendMode & opacity, mask via destination-in, then composite
+      // groupCanvas onto destCtx with base's blendMode & opacity.
+      const baseCanvas = this.acquireCompositeScratch(
+        canvasW,
+        canvasH,
+        ephemeralPool
+      );
+      const groupCanvas = this.acquireCompositeScratch(
+        canvasW,
+        canvasH,
+        ephemeralPool
+      );
+      const bCtx = baseCanvas.getContext('2d');
+      const gCtx = groupCanvas.getContext('2d');
+
+      if (bCtx && gCtx) {
+        bCtx.setTransform(1, 0, 0, 1, 0, 0);
+        bCtx.clearRect(0, 0, canvasW, canvasH);
+        renderIsolatedNode(base, bCtx, 1, 'source-over');
+
+        gCtx.setTransform(1, 0, 0, 1, 0, 0);
+        gCtx.clearRect(0, 0, canvasW, canvasH);
+        gCtx.globalAlpha = 1;
+        gCtx.globalCompositeOperation = 'source-over';
+        gCtx.drawImage(baseCanvas, 0, 0);
+
+        for (let c = idx + 1; c < groupEnd; c++) {
+          const child = siblings[c];
+          if (!child.visible || child.opacity <= 0) continue;
+          const childOp = layerBlendModeToCompositeOp(child.blendMode);
+          const childOpacity = clamp(child.opacity, 0, 1);
+          renderIsolatedNode(child, gCtx, childOpacity, childOp);
+        }
+
+        // Apply base alpha mask strictly to clipped group
+        gCtx.save();
+        gCtx.setTransform(1, 0, 0, 1, 0, 0);
+        gCtx.globalAlpha = 1;
+        gCtx.globalCompositeOperation = 'destination-in';
+        gCtx.drawImage(baseCanvas, 0, 0);
+        gCtx.restore();
+
+        destCtx.save();
+        destCtx.setTransform(1, 0, 0, 1, 0, 0);
+        destCtx.globalAlpha = baseOpacity;
+        destCtx.globalCompositeOperation = baseOp;
+        destCtx.drawImage(groupCanvas, 0, 0);
+        destCtx.restore();
+      }
+
+      this.releaseCompositeScratch(groupCanvas, ephemeralPool);
+      this.releaseCompositeScratch(baseCanvas, ephemeralPool);
+      idx = groupEnd;
+    }
+  }
+
   private renderSingleLayerLive(
     ctx: CanvasRenderingContext2D,
     layer: LayerConfig,
@@ -5311,13 +7384,164 @@ export class InfiniteCanvasEngine {
       maxTy: number;
     },
     screenScale: number,
-    activeLayerCache?: StrokeActiveLayerCache | null
+    activeLayerCache?: StrokeActiveLayerCache | null,
+    overrideOpacity?: number,
+    overrideCompositeOp?: GlobalCompositeOperation,
+    viewportCanvasDims?: {
+      w: number;
+      h: number;
+      applyTransform: (c: CanvasRenderingContext2D) => void;
+    }
   ): void {
-    const tileMap = this.layerTiles.get(layer.id);
+    const tileMap = this.getEffectiveLayerTileMap(layer.id);
+    const effOpacity =
+      overrideOpacity !== undefined ? overrideOpacity : layer.opacity;
+    const effOp =
+      overrideCompositeOp !== undefined
+        ? overrideCompositeOp
+        : layerBlendModeToCompositeOp(layer.blendMode);
+
+    const hasInkPreview = Boolean(
+      this.activeStroke &&
+        this.activeStroke.layerId === layer.id &&
+        this.activeStroke.inkBufferTiles
+    );
+    const hasWatercolorPreview = Boolean(
+      this.activeStroke &&
+        this.activeStroke.layerId === layer.id &&
+        this.activeStroke.watercolorTiles
+    );
+    const hasAirbrushPreview = Boolean(
+      this.activeStroke &&
+        this.activeStroke.layerId === layer.id &&
+        this.activeStroke.airbrushPreviewTiles
+    );
+    const hasChasePreview = Boolean(
+      this.activeStroke &&
+        this.activeStroke.layerId === layer.id &&
+        this.activeStroke.hasMoved &&
+        this.activeStroke.tool === 'pen' &&
+        this.activeStroke.globalPressure.lowLatencyPreview
+    );
+    const hasGradientPreview = Boolean(
+      this.activeGradientSession &&
+        this.activeGradientSession.layerId === layer.id
+    );
+    const floatingEntry = this.floatingTransform?.entries.get(layer.id);
+    const hasFloatingPreview = Boolean(
+      this.floatingTransform && floatingEntry && floatingEntry.hasPixels
+    );
+
+    // When alphaLock is active AND there are transient live previews (watercolor,
+    // semi-transparent ink, airbrush coverage buffer, chase tip, or gradient), isolate
+    // onto a scratch canvas so transient previews respect existing layer alpha via source-atop.
+    if (
+      layer.alphaLock &&
+      viewportCanvasDims &&
+      (hasInkPreview ||
+        hasWatercolorPreview ||
+        hasAirbrushPreview ||
+        hasChasePreview ||
+        hasGradientPreview)
+    ) {
+      const scratch = this.acquireCompositeScratch(
+        viewportCanvasDims.w,
+        viewportCanvasDims.h
+      );
+      const sCtx = scratch.getContext('2d');
+      if (sCtx) {
+        sCtx.setTransform(1, 0, 0, 1, 0, 0);
+        sCtx.clearRect(0, 0, viewportCanvasDims.w, viewportCanvasDims.h);
+        sCtx.save();
+        viewportCanvasDims.applyTransform(sCtx);
+        sCtx.globalAlpha = 1;
+        sCtx.globalCompositeOperation = 'source-over';
+        this.drawTileMapSeamless(sCtx, tileMap, visibleTileRange, {
+          maxStitchDim: 2560,
+          desiredScreenScale: screenScale,
+        });
+
+        sCtx.globalCompositeOperation = 'source-atop';
+        if (hasInkPreview && this.activeStroke?.inkBufferTiles) {
+          sCtx.globalAlpha = clamp(this.activeStroke.settings.opacity, 0.05, 1);
+          this.drawTileMapSeamless(
+            sCtx,
+            this.activeStroke.inkBufferTiles,
+            visibleTileRange,
+            {maxStitchDim: 2560, desiredScreenScale: screenScale}
+          );
+        }
+        if (hasWatercolorPreview && this.activeStroke?.watercolorTiles) {
+          sCtx.globalAlpha = clamp(
+            this.activeStroke.settings.opacity,
+            0.08,
+            0.92
+          );
+          this.drawTileMapSeamless(
+            sCtx,
+            this.activeStroke.watercolorTiles,
+            visibleTileRange,
+            {maxStitchDim: 2560, desiredScreenScale: screenScale}
+          );
+        }
+        if (hasAirbrushPreview && this.activeStroke?.airbrushPreviewTiles) {
+          sCtx.save();
+          if (this.selectionMask) {
+            this.applyPolygonClip(sCtx, this.selectionMask.worldPoints);
+          }
+          sCtx.globalAlpha = 1;
+          this.drawTileMapSeamless(
+            sCtx,
+            this.activeStroke.airbrushPreviewTiles,
+            visibleTileRange,
+            {maxStitchDim: 2560, desiredScreenScale: screenScale}
+          );
+          sCtx.restore();
+        }
+        if (hasGradientPreview && this.activeGradientSession) {
+          this.renderGradientSessionOnWorldCtx(
+            sCtx,
+            this.activeGradientSession,
+            1
+          );
+        }
+        sCtx.restore();
+
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = effOpacity;
+        ctx.globalCompositeOperation = effOp;
+        ctx.drawImage(scratch, 0, 0);
+        ctx.restore();
+      }
+      this.releaseCompositeScratch(scratch);
+      return;
+    }
+
+    const movePreview =
+      this.layerMovePreview && this.layerMovePreview.layerIds.has(layer.id)
+        ? this.layerMovePreview
+        : null;
+    const effectiveTileRange = movePreview
+      ? {
+          minTx:
+            visibleTileRange.minTx - Math.ceil(movePreview.dx / TILE_SIZE) - 1,
+          maxTx:
+            visibleTileRange.maxTx - Math.floor(movePreview.dx / TILE_SIZE) + 1,
+          minTy:
+            visibleTileRange.minTy - Math.ceil(movePreview.dy / TILE_SIZE) - 1,
+          maxTy:
+            visibleTileRange.maxTy - Math.floor(movePreview.dy / TILE_SIZE) + 1,
+        }
+      : visibleTileRange;
 
     ctx.save();
-    ctx.globalAlpha = layer.opacity;
-    if (activeLayerCache) {
+    if (movePreview) {
+      ctx.translate(movePreview.dx, movePreview.dy);
+    }
+    ctx.globalAlpha = effOpacity;
+    ctx.globalCompositeOperation = effOp;
+    if (activeLayerCache && !movePreview) {
       this.syncActiveLayerCache(activeLayerCache, layer.id);
       const cols = activeLayerCache.maxTx - activeLayerCache.minTx + 1;
       const rows = activeLayerCache.maxTy - activeLayerCache.minTy + 1;
@@ -5333,20 +7557,16 @@ export class InfiniteCanvasEngine {
         rows * TILE_SIZE
       );
     } else {
-      this.drawTileMapSeamless(ctx, tileMap, visibleTileRange, {
+      this.drawTileMapSeamless(ctx, tileMap, effectiveTileRange, {
         maxStitchDim: 2560,
         desiredScreenScale: screenScale,
       });
     }
 
     // Live semi-transparent ink preview layer before stroke commits
-    if (
-      this.activeStroke &&
-      this.activeStroke.layerId === layer.id &&
-      this.activeStroke.inkBufferTiles
-    ) {
+    if (hasInkPreview && this.activeStroke?.inkBufferTiles) {
       ctx.globalAlpha =
-        layer.opacity * clamp(this.activeStroke.settings.opacity, 0.05, 1);
+        effOpacity * clamp(this.activeStroke.settings.opacity, 0.05, 1);
       this.drawTileMapSeamless(
         ctx,
         this.activeStroke.inkBufferTiles,
@@ -5359,13 +7579,9 @@ export class InfiniteCanvasEngine {
     }
 
     // Live watercolor preview layer before stroke commits
-    if (
-      this.activeStroke &&
-      this.activeStroke.layerId === layer.id &&
-      this.activeStroke.watercolorTiles
-    ) {
+    if (hasWatercolorPreview && this.activeStroke?.watercolorTiles) {
       ctx.globalAlpha =
-        layer.opacity * clamp(this.activeStroke.settings.opacity, 0.08, 0.92);
+        effOpacity * clamp(this.activeStroke.settings.opacity, 0.08, 0.92);
       this.drawTileMapSeamless(
         ctx,
         this.activeStroke.watercolorTiles,
@@ -5377,14 +7593,27 @@ export class InfiniteCanvasEngine {
       );
     }
 
+    // Live 32-bit float airbrush coverage preview before stroke commits
+    if (hasAirbrushPreview && this.activeStroke?.airbrushPreviewTiles) {
+      ctx.save();
+      if (this.selectionMask) {
+        this.applyPolygonClip(ctx, this.selectionMask.worldPoints);
+      }
+      ctx.globalAlpha = effOpacity;
+      this.drawTileMapSeamless(
+        ctx,
+        this.activeStroke.airbrushPreviewTiles,
+        visibleTileRange,
+        {
+          maxStitchDim: 2560,
+          desiredScreenScale: screenScale,
+        }
+      );
+      ctx.restore();
+    }
+
     // Zero-lag transient chase & predicted tip preview for pen strokes
-    if (
-      this.activeStroke &&
-      this.activeStroke.layerId === layer.id &&
-      this.activeStroke.hasMoved &&
-      this.activeStroke.tool === 'pen' &&
-      this.activeStroke.globalPressure.lowLatencyPreview
-    ) {
+    if (hasChasePreview && this.activeStroke) {
       const s = this.activeStroke;
       const previewChain: Point2D[] = [s.lastDrawnPoint];
       const pushIfDistinct = (pt: Point2D) => {
@@ -5408,12 +7637,12 @@ export class InfiniteCanvasEngine {
         const previewOpacity =
           s.settings.penVariant === 'pencil'
             ? clamp(
-                layer.opacity * s.lastDrawnPencilPreviewAlpha * 0.65,
+                effOpacity * s.lastDrawnPencilPreviewAlpha * 0.65,
                 0.03,
                 0.38
               )
             : clamp(
-                layer.opacity * s.settings.opacity * s.lastDrawnOpacityFactor,
+                effOpacity * s.settings.opacity * s.lastDrawnOpacityFactor,
                 0.06,
                 1
               );
@@ -5433,38 +7662,126 @@ export class InfiniteCanvasEngine {
     }
 
     // Live floating selection transform preview at each target layer's exact z-order
-    const floatingEntry = this.floatingTransform?.entries.get(layer.id);
-    if (this.floatingTransform && floatingEntry && floatingEntry.hasPixels) {
+    if (hasFloatingPreview && this.floatingTransform && floatingEntry) {
       const ft = this.floatingTransform;
-      const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
-      const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
       ctx.save();
-      ctx.globalAlpha = layer.opacity;
+      ctx.globalAlpha = effOpacity;
+      ctx.globalCompositeOperation = effOp;
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.translate(ft.transform.centerX, ft.transform.centerY);
-      ctx.rotate(ft.transform.rotation);
-      ctx.scale(
-        ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
-        ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
-      );
-      ctx.drawImage(floatingEntry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
+      if (ft.transform.perspectiveCorners) {
+        drawPerspectiveQuadPreview(
+          ctx,
+          floatingEntry.sourceCanvas,
+          ft.transform.perspectiveCorners,
+          ft.transform.flipX,
+          ft.transform.flipY,
+          10
+        );
+      } else {
+        const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
+        const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
+        ctx.translate(ft.transform.centerX, ft.transform.centerY);
+        ctx.rotate(ft.transform.rotation);
+        ctx.scale(
+          ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
+          ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+        );
+        ctx.drawImage(floatingEntry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
+      }
       ctx.restore();
     }
 
     // Live interactive gradient preview at the target layer's exact z-order
-    if (
-      this.activeGradientSession &&
-      this.activeGradientSession.layerId === layer.id
-    ) {
+    if (hasGradientPreview && this.activeGradientSession) {
       this.renderGradientSessionOnWorldCtx(
         ctx,
         this.activeGradientSession,
-        layer.opacity
+        effOpacity
       );
     }
 
     ctx.restore();
+  }
+
+  /**
+   * Determines whether the Phase 2 O(dirty tiles) 3-slice strokeCompositeCache
+   * can safely accelerate viewport rendering for `activeLayerId` without distorting
+   * clipping groups, isolated folders, or blend modes on layers above.
+   */
+  private canUseStrokeCompositeFastPath(
+    layers: readonly LayerConfig[],
+    activeLayerId: LayerId
+  ): boolean {
+    const activeIdx = layers.findIndex((l) => l.id === activeLayerId);
+    if (activeIdx < 0) return false;
+    const activeLayer = layers[activeIdx];
+    if (
+      activeLayer.isFolder ||
+      !isLayerEffectivelyVisible(activeLayer, layers) ||
+      activeLayer.opacity <= 0
+    ) {
+      return false;
+    }
+
+    // Live alphaLock preview with buffered ink/watercolor/airbrush uses isolated source-atop
+    if (
+      activeLayer.alphaLock &&
+      this.activeStroke &&
+      this.activeStroke.layerId === activeLayerId &&
+      (this.activeStroke.inkBufferTiles ||
+        this.activeStroke.watercolorTiles ||
+        this.activeStroke.airbrushPreviewTiles)
+    ) {
+      return false;
+    }
+
+    const byId = new Map<LayerId, LayerConfig>();
+    for (const l of layers) byId.set(l.id, l);
+
+    // Helper: check if `node` is part of a clipping group among its direct siblings
+    const isInClippingGroup = (node: LayerConfig): boolean => {
+      const pid = node.parentFolderId ?? '';
+      const sibs = layers.filter((l) => (l.parentFolderId ?? '') === pid);
+      const sIdx = sibs.findIndex((l) => l.id === node.id);
+      if (sIdx < 0) return false;
+      if (node.clipToBelow && sIdx > 0) return true;
+      if (sIdx + 1 < sibs.length && sibs[sIdx + 1].clipToBelow) return true;
+      return false;
+    };
+
+    if (isInClippingGroup(activeLayer)) return false;
+
+    // Walk ancestors: all ancestor folders must be normal opaque pass-through folders
+    const ancestorIds = new Set<LayerId>();
+    let curPid = activeLayer.parentFolderId ?? '';
+    while (curPid) {
+      if (ancestorIds.has(curPid)) break;
+      const anc = byId.get(curPid);
+      if (!anc || !anc.isFolder) break;
+      ancestorIds.add(anc.id);
+      if (
+        (anc.blendMode ?? 'normal') !== 'normal' ||
+        anc.opacity < 0.999 ||
+        isInClippingGroup(anc)
+      ) {
+        return false;
+      }
+      curPid = anc.parentFolderId ?? '';
+    }
+
+    // Any visible layer/folder strictly above activeLayer with non-normal blendMode
+    // must blend dynamically against the live stroke rather than a pre-baked aboveCanvas.
+    for (let i = activeIdx + 1; i < layers.length; i++) {
+      const above = layers[i];
+      if (ancestorIds.has(above.id)) continue;
+      if (!above.visible || above.opacity <= 0) continue;
+      if ((above.blendMode ?? 'normal') !== 'normal') {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   private ensureStrokeCompositeCache(
@@ -5492,7 +7809,10 @@ export class InfiniteCanvasEngine {
     if (activeIdx < 0) return null;
 
     const layerSig = layers
-      .map((l) => `${l.id}:${l.visible ? 1 : 0}:${l.opacity.toFixed(2)}`)
+      .map(
+        (l) =>
+          `${l.id}:${l.visible ? 1 : 0}:${l.opacity.toFixed(2)}:${l.blendMode ?? 'normal'}:${l.clipToBelow ? 1 : 0}:${l.isFolder ? 1 : 0}:${l.parentFolderId ?? ''}`
+      )
       .join(',');
     const gridSig = grid
       ? `${grid.visible ? 1 : 0}:${grid.type}:${grid.color}:${grid.opacity.toFixed(2)}:${grid.spacing}`
@@ -5511,6 +7831,7 @@ export class InfiniteCanvasEngine {
       camera.y.toFixed(2),
       camera.zoom.toFixed(4),
       camera.rotation.toFixed(4),
+      camera.flipHorizontal ? 'F1' : 'F0',
       backgroundColor,
       gridSig,
       layerSig,
@@ -5521,6 +7842,29 @@ export class InfiniteCanvasEngine {
     }
     if (!allowBuild) {
       return null;
+    }
+
+    const flipX = camera.flipHorizontal ? -1 : 1;
+    const applyWorldTransform = (c: CanvasRenderingContext2D) => {
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.translate(vw / 2, vh / 2);
+      c.scale(flipX * camera.zoom, camera.zoom);
+      c.rotate(camera.rotation);
+      c.translate(-camera.x, -camera.y);
+      if (this.pageBounds) {
+        c.beginPath();
+        c.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
+        c.clip();
+      }
+    };
+
+    const belowIdSet = new Set<LayerId>();
+    for (let i = 0; i < activeIdx; i++) {
+      if (!layers[i].isFolder) belowIdSet.add(layers[i].id);
+    }
+    const aboveIdSet = new Set<LayerId>();
+    for (let i = activeIdx + 1; i < layers.length; i++) {
+      if (!layers[i].isFolder) aboveIdSet.add(layers[i].id);
     }
 
     const belowCanvas =
@@ -5543,33 +7887,41 @@ export class InfiniteCanvasEngine {
       backgroundColor,
       grid
     );
-    if (this.pageBounds) {
-      belowCtx.beginPath();
-      belowCtx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
-      belowCtx.clip();
-    }
-    for (let i = 0; i < activeIdx; i++) {
-      const layer = layers[i];
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
-      if (!tileMap || tileMap.size === 0) continue;
-      belowCtx.save();
-      belowCtx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(belowCtx, tileMap, visibleTileRange, {
-        maxStitchDim: 2560,
-        desiredScreenScale: screenScale,
+    if (belowIdSet.size > 0) {
+      this.compositeLayerTree({
+        destCtx: belowCtx,
+        canvasW: targetW,
+        canvasH: targetH,
+        layers,
+        parentId: '',
+        applyTransform: applyWorldTransform,
+        renderLayerContent: (c, layer, opacity, compositeOp) => {
+          const tileMap = this.layerTiles.get(layer.id);
+          if (!tileMap || tileMap.size === 0) return;
+          c.save();
+          c.globalAlpha = opacity;
+          c.globalCompositeOperation = compositeOp;
+          this.drawTileMapSeamless(c, tileMap, visibleTileRange, {
+            maxStitchDim: 2560,
+            desiredScreenScale: screenScale,
+          });
+          c.restore();
+        },
+        tileRange: visibleTileRange,
+        includeLayerPredicate: (l) => belowIdSet.has(l.id),
       });
-      belowCtx.restore();
     }
     belowCtx.restore();
 
     const aboveCanvas =
       this.strokeCompositeCache?.aboveCanvas ?? document.createElement('canvas');
     let hasAboveLayers = false;
-    for (let i = activeIdx + 1; i < layers.length; i++) {
-      const layer = layers[i];
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
+    for (const lid of aboveIdSet) {
+      const layer = layers.find((l) => l.id === lid);
+      if (!layer || !isLayerEffectivelyVisible(layer, layers) || layer.opacity <= 0) {
+        continue;
+      }
+      const tileMap = this.layerTiles.get(lid);
       if (tileMap && tileMap.size > 0) {
         hasAboveLayers = true;
         break;
@@ -5586,29 +7938,28 @@ export class InfiniteCanvasEngine {
         aboveCtx.save();
         aboveCtx.setTransform(1, 0, 0, 1, 0, 0);
         aboveCtx.clearRect(0, 0, targetW, targetH);
-        aboveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        aboveCtx.translate(vw / 2, vh / 2);
-        aboveCtx.scale(camera.zoom, camera.zoom);
-        aboveCtx.rotate(camera.rotation);
-        aboveCtx.translate(-camera.x, -camera.y);
-        if (this.pageBounds) {
-          aboveCtx.beginPath();
-          aboveCtx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
-          aboveCtx.clip();
-        }
-        for (let i = activeIdx + 1; i < layers.length; i++) {
-          const layer = layers[i];
-          if (!layer.visible || layer.opacity <= 0) continue;
-          const tileMap = this.layerTiles.get(layer.id);
-          if (!tileMap || tileMap.size === 0) continue;
-          aboveCtx.save();
-          aboveCtx.globalAlpha = layer.opacity;
-          this.drawTileMapSeamless(aboveCtx, tileMap, visibleTileRange, {
-            maxStitchDim: 2560,
-            desiredScreenScale: screenScale,
-          });
-          aboveCtx.restore();
-        }
+        this.compositeLayerTree({
+          destCtx: aboveCtx,
+          canvasW: targetW,
+          canvasH: targetH,
+          layers,
+          parentId: '',
+          applyTransform: applyWorldTransform,
+          renderLayerContent: (c, layer, opacity, compositeOp) => {
+            const tileMap = this.layerTiles.get(layer.id);
+            if (!tileMap || tileMap.size === 0) return;
+            c.save();
+            c.globalAlpha = opacity;
+            c.globalCompositeOperation = compositeOp;
+            this.drawTileMapSeamless(c, tileMap, visibleTileRange, {
+              maxStitchDim: 2560,
+              desiredScreenScale: screenScale,
+            });
+            c.restore();
+          },
+          tileRange: visibleTileRange,
+          includeLayerPredicate: (l) => aboveIdSet.has(l.id),
+        });
         aboveCtx.restore();
       }
     }
@@ -5640,8 +7991,13 @@ export class InfiniteCanvasEngine {
     layers: LayerConfig[],
     backgroundColor = '#FFFFFF',
     grid?: BoardGridSettings,
-    options?: {desynchronized?: boolean}
+    options?: {
+      desynchronized?: boolean;
+      tomboOverlay?: TomboOverlayConfig;
+    }
   ): void {
+    this.syncLayerMetadata(layers);
+
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const targetW = Math.max(1, Math.round(vw * dpr));
     const targetH = Math.max(1, Math.round(vh * dpr));
@@ -5661,6 +8017,40 @@ export class InfiniteCanvasEngine {
     const visibleTileRange = getTileRangeForBounds(visibleBounds);
     const screenScale = camera.zoom * dpr;
 
+    const flipX = camera.flipHorizontal ? -1 : 1;
+    const applyWorldTransform = (c: CanvasRenderingContext2D) => {
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.translate(vw / 2, vh / 2);
+      c.scale(flipX * camera.zoom, camera.zoom);
+      c.rotate(camera.rotation);
+      c.translate(-camera.x, -camera.y);
+      if (this.pageBounds) {
+        c.beginPath();
+        c.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
+        c.clip();
+      }
+    };
+
+    const drawViewportTomboOverlay = () => {
+      const ov = options?.tomboOverlay;
+      if (!ov || !ov.tombo.enabled || !this.pageBounds) return;
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.translate(vw / 2, vh / 2);
+      ctx.scale(flipX * camera.zoom, camera.zoom);
+      ctx.rotate(camera.rotation);
+      ctx.translate(-camera.x, -camera.y);
+      drawMangaTombo(ctx, {
+        pageWidth: this.pageBounds.width,
+        pageHeight: this.pageBounds.height,
+        dpi: ov.dpi,
+        isSpread: ov.isSpread,
+        tombo: ov.tombo,
+        zoom: camera.zoom,
+      });
+      ctx.restore();
+    };
+
     // O(dirty tiles) fast path: cache static layers above & below AND incrementally
     // patch only dirty tiles on the active layer (also stays warm across rapid strokes & pen-up).
     const cachedLayerId =
@@ -5670,10 +8060,13 @@ export class InfiniteCanvasEngine {
     if (
       cachedLayerId &&
       !this.floatingTransform &&
-      !this.activeGradientSession
+      !this.activeGradientSession &&
+      !this.layerAdjustmentSession &&
+      !this.layerMovePreview &&
+      this.canUseStrokeCompositeFastPath(layers, cachedLayerId)
     ) {
       const activeLayer = layers.find((l) => l.id === cachedLayerId);
-      if (activeLayer && activeLayer.visible && activeLayer.opacity > 0) {
+      if (activeLayer) {
         const cache = this.ensureStrokeCompositeCache(
           targetW,
           targetH,
@@ -5697,41 +8090,28 @@ export class InfiniteCanvasEngine {
           ctx.globalCompositeOperation = 'source-over';
           ctx.drawImage(cache.belowCanvas, 0, 0);
 
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          ctx.translate(vw / 2, vh / 2);
-          ctx.scale(camera.zoom, camera.zoom);
-          ctx.rotate(camera.rotation);
-          ctx.translate(-camera.x, -camera.y);
-          if (this.pageBounds) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
-            ctx.clip();
-            this.renderSingleLayerLive(
-              ctx,
-              activeLayer,
-              camera,
-              visibleTileRange,
-              screenScale,
-              cache.activeLayer
-            );
-            ctx.restore();
-          } else {
-            this.renderSingleLayerLive(
-              ctx,
-              activeLayer,
-              camera,
-              visibleTileRange,
-              screenScale,
-              cache.activeLayer
-            );
-          }
+          ctx.save();
+          applyWorldTransform(ctx);
+          this.renderSingleLayerLive(
+            ctx,
+            activeLayer,
+            camera,
+            visibleTileRange,
+            screenScale,
+            cache.activeLayer,
+            activeLayer.opacity,
+            layerBlendModeToCompositeOp(activeLayer.blendMode),
+            {w: targetW, h: targetH, applyTransform: applyWorldTransform}
+          );
+          ctx.restore();
 
           if (cache.hasAboveLayers) {
             ctx.setTransform(1, 0, 0, 1, 0, 0);
             ctx.globalAlpha = 1;
+            ctx.globalCompositeOperation = 'source-over';
             ctx.drawImage(cache.aboveCanvas, 0, 0);
           }
+          drawViewportTomboOverlay();
           ctx.restore();
           return;
         }
@@ -5750,33 +8130,38 @@ export class InfiniteCanvasEngine {
       grid
     );
 
-    if (this.pageBounds) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, this.pageBounds.width, this.pageBounds.height);
-      ctx.clip();
-    }
-    for (const layer of layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      this.renderSingleLayerLive(
-        ctx,
-        layer,
-        camera,
-        visibleTileRange,
-        screenScale
-      );
-    }
-    if (this.pageBounds) {
-      ctx.restore();
-    }
+    this.compositeLayerTree({
+      destCtx: ctx,
+      canvasW: targetW,
+      canvasH: targetH,
+      layers,
+      parentId: '',
+      applyTransform: applyWorldTransform,
+      renderLayerContent: (c, layer, opacity, compositeOp) => {
+        this.renderSingleLayerLive(
+          c,
+          layer,
+          camera,
+          visibleTileRange,
+          screenScale,
+          null,
+          opacity,
+          compositeOp,
+          {w: targetW, h: targetH, applyTransform: applyWorldTransform}
+        );
+      },
+      tileRange: visibleTileRange,
+    });
 
+    drawViewportTomboOverlay();
     ctx.restore();
   }
 
   /**
    * Exports either the entire current viewport OR a user-selected screen crop rect.
-   * Respects current zoom, pan, rotation, layer visibility, opacity, optional ruling lines,
-   * configurable exportScale (up to 6144px), and PNG pHYs DPI metadata.
+   * Respects current zoom, pan, rotation, multi-level folders, blend modes, clipping,
+   * layer visibility, opacity, optional ruling lines, configurable exportScale (up to 6144px),
+   * and PNG pHYs DPI metadata.
    */
   public async exportImage(params: {
     cropRect: CropRectScreen | null;
@@ -5789,9 +8174,12 @@ export class InfiniteCanvasEngine {
     backgroundColor: string;
     grid?: BoardGridSettings;
     includeGrid?: boolean;
+    tomboOverlay?: TomboOverlayConfig;
+    includeTombo?: boolean;
     exportScale?: number;
     maxDim?: number;
     dpi?: number;
+    jpegQuality?: number;
   }): Promise<{
     blob: Blob;
     width: number;
@@ -5825,7 +8213,10 @@ export class InfiniteCanvasEngine {
     const targetW = Math.max(1, Math.round(safeW * clampedScale));
     const targetH = Math.max(1, Math.round(safeH * clampedScale));
     const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const quality = format === 'jpeg' ? 0.92 : undefined;
+    const quality =
+      format === 'jpeg'
+        ? clamp(params.jpegQuality ?? 0.92, 0.5, 1)
+        : undefined;
 
     const worldCorners = getScreenRectWorldCorners(
       rect.x,
@@ -5857,36 +8248,69 @@ export class InfiniteCanvasEngine {
       const scaleX = outW / safeW;
       const scaleY = outH / safeH;
 
-      ctx.save();
-      ctx.scale(scaleX, scaleY);
-      ctx.translate(-rect.x, -rect.y);
-
-      // Exact same camera transform as viewport
-      ctx.translate(vw / 2, vh / 2);
-      ctx.scale(camera.zoom, camera.zoom);
-      ctx.rotate(camera.rotation);
-      ctx.translate(-camera.x, -camera.y);
+      const applyExportTransform = (c: CanvasRenderingContext2D) => {
+        c.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+        c.translate(-rect.x, -rect.y);
+        c.translate(vw / 2, vh / 2);
+        c.scale(camera.zoom, camera.zoom);
+        c.rotate(camera.rotation);
+        c.translate(-camera.x, -camera.y);
+      };
 
       if (includeGrid && grid?.visible) {
-        this.drawBoardGrid(ctx, bounds, camera.zoom * scaleX, grid);
-      }
-
-      const stitchLimit = Math.min(6144, Math.max(3072, Math.max(outW, outH)));
-      for (const layer of layers) {
-        if (!layer.visible || layer.opacity <= 0) continue;
-        const tileMap = this.layerTiles.get(layer.id);
-        if (!tileMap || tileMap.size === 0) continue;
-
         ctx.save();
-        ctx.globalAlpha = layer.opacity;
-        this.drawTileMapSeamless(ctx, tileMap, exportTileRange, {
-          maxStitchDim: stitchLimit,
-          desiredScreenScale: camera.zoom * scaleX,
-        });
+        applyExportTransform(ctx);
+        this.drawBoardGrid(ctx, bounds, camera.zoom * scaleX, grid);
         ctx.restore();
       }
 
-      ctx.restore();
+      const stitchLimit = Math.min(6144, Math.max(3072, Math.max(outW, outH)));
+      const tempPool: HTMLCanvasElement[] = [];
+      try {
+        this.compositeLayerTree({
+          destCtx: ctx,
+          canvasW: outW,
+          canvasH: outH,
+          layers,
+          parentId: '',
+          applyTransform: applyExportTransform,
+          renderLayerContent: (c, layer, opacity, compositeOp) => {
+            const tileMap = this.layerTiles.get(layer.id);
+            if (!tileMap || tileMap.size === 0) return;
+            c.save();
+            c.globalAlpha = opacity;
+            c.globalCompositeOperation = compositeOp;
+            this.drawTileMapSeamless(c, tileMap, exportTileRange, {
+              maxStitchDim: stitchLimit,
+              desiredScreenScale: camera.zoom * scaleX,
+            });
+            c.restore();
+          },
+          tileRange: exportTileRange,
+          ephemeralPool: tempPool,
+        });
+      } finally {
+        for (const sc of tempPool) {
+          releaseCanvasBackingStore(sc);
+        }
+      }
+
+      if (
+        params.includeTombo &&
+        params.tomboOverlay?.tombo.enabled &&
+        this.pageBounds
+      ) {
+        ctx.save();
+        applyExportTransform(ctx);
+        drawMangaTombo(ctx, {
+          pageWidth: this.pageBounds.width,
+          pageHeight: this.pageBounds.height,
+          dpi: params.tomboOverlay.dpi,
+          isSpread: params.tomboOverlay.isSpread,
+          tombo: params.tomboOverlay.tombo,
+        });
+        ctx.restore();
+      }
 
       const blob = await canvasToBlob(outCanvas, mime, quality);
       if (!blob || blob.size === 0) return null;
@@ -5967,45 +8391,70 @@ export class InfiniteCanvasEngine {
     const scaleY = thumbH / Math.max(1, vh);
     const fitScale = Math.min(scaleX, scaleY);
 
-    ctx.save();
-    ctx.translate(thumbW / 2, thumbH / 2);
-    ctx.scale(camera.zoom * fitScale, camera.zoom * fitScale);
-    ctx.rotate(camera.rotation);
-    ctx.translate(-camera.x, -camera.y);
+    const applyThumbTransform = (tCtx: CanvasRenderingContext2D) => {
+      tCtx.setTransform(1, 0, 0, 1, 0, 0);
+      tCtx.translate(thumbW / 2, thumbH / 2);
+      tCtx.scale(camera.zoom * fitScale, camera.zoom * fitScale);
+      tCtx.rotate(camera.rotation);
+      tCtx.translate(-camera.x, -camera.y);
+    };
 
     const visibleBounds = getVisibleWorldBounds(vw, vh, camera, 120);
+    ctx.save();
+    applyThumbTransform(ctx);
     this.drawBoardGrid(ctx, visibleBounds, camera.zoom * fitScale, grid);
+    ctx.restore();
 
     const thumbTileRange = getTileRangeForBounds(visibleBounds);
     const thumbScale = camera.zoom * fitScale;
-
-    for (const layer of layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
-      if (!tileMap || tileMap.size === 0) continue;
-      ctx.save();
-      ctx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(ctx, tileMap, thumbTileRange, {
-        maxStitchDim: 1536,
-        desiredScreenScale: thumbScale,
+    const tempPool: HTMLCanvasElement[] = [];
+    try {
+      this.compositeLayerTree({
+        destCtx: ctx,
+        canvasW: thumbW,
+        canvasH: thumbH,
+        layers,
+        parentId: '',
+        applyTransform: applyThumbTransform,
+        renderLayerContent: (tCtx, layer, opacity, compositeOp) => {
+          const tileMap = this.layerTiles.get(layer.id);
+          if (!tileMap || tileMap.size === 0) return;
+          tCtx.save();
+          tCtx.globalAlpha = opacity;
+          tCtx.globalCompositeOperation = compositeOp;
+          this.drawTileMapSeamless(tCtx, tileMap, thumbTileRange, {
+            maxStitchDim: 1536,
+            desiredScreenScale: thumbScale,
+          });
+          tCtx.restore();
+        },
+        tileRange: thumbTileRange,
+        ephemeralPool: tempPool,
       });
-      ctx.restore();
+    } finally {
+      for (const sc of tempPool) {
+        releaseCanvasBackingStore(sc);
+      }
     }
 
-    ctx.restore();
     return c.toDataURL('image/jpeg', 0.72);
   }
 
   /**
-   * Merge upperLayerId down onto lowerLayerId (respecting upperOpacity),
-   * remove upperLayerId tiles, and record tile + layer structure changes as 1 atomic Undo step.
+   * Merge upperLayerId down onto lowerLayerId (respecting upperOpacity, upperBlendMode,
+   * and optional upperClipToBelow), remove upperLayerId tiles, and record tile + layer
+   * structure changes as 1 atomic Undo step.
    */
   public mergeLayerDownWithHistory(
     upperLayerId: LayerId,
     lowerLayerId: LayerId,
     upperOpacity: number,
     before: LayerStructureSnapshot,
-    after: LayerStructureSnapshot
+    after: LayerStructureSnapshot,
+    options?: {
+      upperBlendMode?: LayerBlendMode;
+      upperClipToBelow?: boolean;
+    }
   ): boolean {
     if (upperLayerId === lowerLayerId) return false;
     if (this.activeStroke) {
@@ -6024,6 +8473,10 @@ export class InfiniteCanvasEngine {
     };
 
     const upperMap = this.layerTiles.get(upperLayerId);
+    const lowerMap = this.layerTiles.get(lowerLayerId);
+    const blendOp = layerBlendModeToCompositeOp(options?.upperBlendMode);
+    const clipToBelow = Boolean(options?.upperClipToBelow);
+
     if (upperMap && upperMap.size > 0) {
       const alpha = clamp(upperOpacity, 0, 1);
 
@@ -6037,14 +8490,40 @@ export class InfiniteCanvasEngine {
         this.snapshotTileForHistory(entry, upperLayerId, tx, ty);
 
         if (alpha > 0) {
-          const lowerTile = this.getOrCreateTile(lowerLayerId, tx, ty);
-          const lCtx = lowerTile.getContext('2d');
-          if (lCtx) {
-            lCtx.save();
-            lCtx.globalAlpha = alpha;
-            lCtx.globalCompositeOperation = 'source-over';
-            lCtx.drawImage(upperCanvas, 0, 0);
-            lCtx.restore();
+          if (clipToBelow) {
+            const existingLower = lowerMap?.get(localKey);
+            if (existingLower) {
+              const tmp = createTileCanvas();
+              const tCtx = tmp.getContext('2d');
+              const lCtx = existingLower.getContext('2d');
+              if (tCtx && lCtx) {
+                tCtx.drawImage(existingLower, 0, 0);
+                tCtx.globalAlpha = alpha;
+                tCtx.globalCompositeOperation = blendOp;
+                tCtx.drawImage(upperCanvas, 0, 0);
+                tCtx.globalAlpha = 1;
+                tCtx.globalCompositeOperation = 'destination-in';
+                tCtx.drawImage(existingLower, 0, 0);
+
+                lCtx.save();
+                lCtx.setTransform(1, 0, 0, 1, 0, 0);
+                lCtx.globalAlpha = 1;
+                lCtx.globalCompositeOperation = 'copy';
+                lCtx.drawImage(tmp, 0, 0);
+                lCtx.restore();
+              }
+              releaseCanvasBackingStore(tmp);
+            }
+          } else {
+            const lowerTile = this.getOrCreateTile(lowerLayerId, tx, ty);
+            const lCtx = lowerTile.getContext('2d');
+            if (lCtx) {
+              lCtx.save();
+              lCtx.globalAlpha = alpha;
+              lCtx.globalCompositeOperation = blendOp;
+              lCtx.drawImage(upperCanvas, 0, 0);
+              lCtx.restore();
+            }
           }
         }
 
@@ -6060,9 +8539,444 @@ export class InfiniteCanvasEngine {
   }
 
   /**
+   * Rasterizes a folder's entire descendant subtree at native 1:1 tile resolution into
+   * `mergedLayerId`, removes all descendant layer tiles, and records tile + layer structure
+   * changes as 1 atomic Undo step.
+   */
+  public mergeFolderWithHistory(
+    folderId: LayerId,
+    layers: readonly LayerConfig[],
+    mergedLayerId: LayerId,
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
+  ): boolean {
+    const folderIdx = layers.findIndex((l) => l.id === folderId);
+    if (folderIdx < 0 || !layers[folderIdx].isFolder) return false;
+
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+
+    const {start, end} = collectLayerSubtreeRange(folderIdx, layers);
+    const descendantLayers = layers.slice(start, end - 1);
+    const descendantRasterIds = descendantLayers
+      .filter((l) => !l.isFolder)
+      .map((l) => l.id);
+
+    if (
+      this.activeGradientSession &&
+      descendantRasterIds.includes(this.activeGradientSession.layerId)
+    ) {
+      this.activeGradientSession = null;
+    }
+
+    const entry: HistoryEntry = {
+      tiles: new Map(),
+      layerState: {
+        before: cloneLayerStructureSnapshot(before),
+        after: cloneLayerStructureSnapshot(after),
+      },
+    };
+
+    // Collect union of all populated tile coordinates across all raster descendants
+    const tileCoords = new Map<string, {tx: number; ty: number}>();
+    for (const lid of descendantRasterIds) {
+      const tMap = this.layerTiles.get(lid);
+      if (!tMap) continue;
+      for (const localKey of tMap.keys()) {
+        if (!tileCoords.has(localKey)) {
+          const {tx, ty} = parseTileLocalKey(localKey);
+          if (Number.isInteger(tx) && Number.isInteger(ty)) {
+            tileCoords.set(localKey, {tx, ty});
+          }
+        }
+      }
+    }
+
+    // Snapshot every source tile before modifying/removing anything
+    for (const lid of descendantRasterIds) {
+      const tMap = this.layerTiles.get(lid);
+      if (!tMap) continue;
+      for (const localKey of tMap.keys()) {
+        const {tx, ty} = parseTileLocalKey(localKey);
+        this.snapshotTileForHistory(entry, lid, tx, ty);
+      }
+    }
+
+    // Rasterize each populated tile using our exact multi-level recursive compositor
+    const renderedTiles = new Map<string, HTMLCanvasElement>();
+    for (const [localKey, {tx, ty}] of tileCoords.entries()) {
+      const outTile = createTileCanvas();
+      const outCtx = outTile.getContext('2d');
+      if (outCtx) {
+        const tempPool: HTMLCanvasElement[] = [];
+        try {
+          this.compositeLayerTree({
+            destCtx: outCtx,
+            canvasW: TILE_SIZE,
+            canvasH: TILE_SIZE,
+            layers,
+            parentId: folderId,
+            applyTransform: (c) => {
+              c.setTransform(1, 0, 0, 1, -tx * TILE_SIZE, -ty * TILE_SIZE);
+            },
+            renderLayerContent: (c, layer, opacity, compositeOp) => {
+              const tile = this.layerTiles.get(layer.id)?.get(localKey);
+              if (!tile) return;
+              c.save();
+              c.globalAlpha = opacity;
+              c.globalCompositeOperation = compositeOp;
+              c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+              c.restore();
+            },
+            tileRange: {minTx: tx, maxTx: tx, minTy: ty, maxTy: ty},
+            ephemeralPool: tempPool,
+          });
+        } finally {
+          for (const sc of tempPool) {
+            releaseCanvasBackingStore(sc);
+          }
+        }
+        if (!isCanvasEmpty(outTile)) {
+          renderedTiles.set(localKey, outTile);
+        } else {
+          releaseCanvasBackingStore(outTile);
+        }
+      } else {
+        releaseCanvasBackingStore(outTile);
+      }
+    }
+
+    // Clear and release all descendant layer tile maps
+    for (const lid of descendantRasterIds) {
+      const tMap = this.layerTiles.get(lid);
+      if (tMap) {
+        for (const c of tMap.values()) {
+          releaseCanvasBackingStore(c);
+        }
+        tMap.clear();
+      }
+      this.layerTiles.delete(lid);
+    }
+
+    // Install rasterized tiles into mergedLayerId
+    if (renderedTiles.size > 0) {
+      const destMap = this.ensureLayerMap(mergedLayerId);
+      for (const [localKey, tileCanvas] of renderedTiles.entries()) {
+        const {tx, ty} = parseTileLocalKey(localKey);
+        this.snapshotTileForHistory(entry, mergedLayerId, tx, ty);
+        const existing = destMap.get(localKey);
+        if (existing) {
+          releaseCanvasBackingStore(existing);
+        }
+        destMap.set(localKey, tileCanvas);
+      }
+    }
+
+    this.invalidateCompositeCache();
+    this.finalizeHistoryEntry(entry);
+    return true;
+  }
+
+  /**
+   * Composites an arbitrary subset of selected layers/folders (specified by the
+   * expanded set of all selected IDs `includedIds`) in exact bottom-to-top tree
+   * order into `mergedLayerId`, clears all removed raster layers, and records
+   * both tile & layer-structure diffs as 1 atomic Undo step.
+   */
+  public mergeSelectedLayersWithHistory(
+    includedIds: ReadonlySet<LayerId>,
+    layers: readonly LayerConfig[],
+    mergedLayerId: LayerId,
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
+  ): boolean {
+    if (includedIds.size === 0) return false;
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+
+    const removedRasterIds = layers
+      .filter((l) => !l.isFolder && includedIds.has(l.id))
+      .map((l) => l.id);
+
+    if (
+      this.activeGradientSession &&
+      removedRasterIds.includes(this.activeGradientSession.layerId)
+    ) {
+      this.activeGradientSession = null;
+    }
+
+    const entry: HistoryEntry = {
+      tiles: new Map(),
+      layerState: {
+        before: cloneLayerStructureSnapshot(before),
+        after: cloneLayerStructureSnapshot(after),
+      },
+    };
+
+    // Build a filtered layer tree containing only the selected items (promoting roots whose parent is not selected)
+    const filteredLayers: LayerConfig[] = layers
+      .filter((l) => includedIds.has(l.id))
+      .map((l) => ({
+        ...l,
+        parentFolderId:
+          l.parentFolderId && includedIds.has(l.parentFolderId)
+            ? l.parentFolderId
+            : '',
+      }));
+
+    // Collect union of all populated tile coordinates across selected raster layers
+    const tileCoords = new Map<string, {tx: number; ty: number}>();
+    for (const lid of removedRasterIds) {
+      const tMap = this.layerTiles.get(lid);
+      if (!tMap) continue;
+      for (const localKey of tMap.keys()) {
+        if (!tileCoords.has(localKey)) {
+          const {tx, ty} = parseTileLocalKey(localKey);
+          if (Number.isInteger(tx) && Number.isInteger(ty)) {
+            tileCoords.set(localKey, {tx, ty});
+          }
+        }
+      }
+    }
+
+    // Snapshot every source tile before modifying/removing
+    for (const lid of removedRasterIds) {
+      const tMap = this.layerTiles.get(lid);
+      if (!tMap) continue;
+      for (const localKey of tMap.keys()) {
+        const {tx, ty} = parseTileLocalKey(localKey);
+        this.snapshotTileForHistory(entry, lid, tx, ty);
+      }
+    }
+
+    // Rasterize each populated tile using the recursive folder/clip compositor
+    const renderedTiles = new Map<string, HTMLCanvasElement>();
+    for (const [localKey, {tx, ty}] of tileCoords.entries()) {
+      const outTile = createTileCanvas();
+      const outCtx = outTile.getContext('2d');
+      if (outCtx) {
+        const tempPool: HTMLCanvasElement[] = [];
+        try {
+          this.compositeLayerTree({
+            destCtx: outCtx,
+            canvasW: TILE_SIZE,
+            canvasH: TILE_SIZE,
+            layers: filteredLayers,
+            parentId: '',
+            applyTransform: (c) => {
+              c.setTransform(1, 0, 0, 1, -tx * TILE_SIZE, -ty * TILE_SIZE);
+            },
+            renderLayerContent: (c, layer, opacity, compositeOp) => {
+              const tile = this.layerTiles.get(layer.id)?.get(localKey);
+              if (!tile) return;
+              c.save();
+              c.globalAlpha = opacity;
+              c.globalCompositeOperation = compositeOp;
+              c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+              c.restore();
+            },
+            tileRange: {minTx: tx, maxTx: tx, minTy: ty, maxTy: ty},
+            ephemeralPool: tempPool,
+          });
+        } finally {
+          for (const sc of tempPool) {
+            releaseCanvasBackingStore(sc);
+          }
+        }
+        if (!isCanvasEmpty(outTile)) {
+          renderedTiles.set(localKey, outTile);
+        } else {
+          releaseCanvasBackingStore(outTile);
+        }
+      } else {
+        releaseCanvasBackingStore(outTile);
+      }
+    }
+
+    // Clear and release all source raster layers
+    for (const lid of removedRasterIds) {
+      const tMap = this.layerTiles.get(lid);
+      if (tMap) {
+        for (const c of tMap.values()) {
+          releaseCanvasBackingStore(c);
+        }
+        tMap.clear();
+      }
+      this.layerTiles.delete(lid);
+    }
+
+    // Install rasterized tiles into mergedLayerId
+    if (renderedTiles.size > 0) {
+      const destMap = this.ensureLayerMap(mergedLayerId);
+      for (const [localKey, tileCanvas] of renderedTiles.entries()) {
+        const {tx, ty} = parseTileLocalKey(localKey);
+        this.snapshotTileForHistory(entry, mergedLayerId, tx, ty);
+        const existing = destMap.get(localKey);
+        if (existing) {
+          releaseCanvasBackingStore(existing);
+        }
+        destMap.set(localKey, tileCanvas);
+      }
+    }
+
+    this.invalidateCompositeCache();
+    this.finalizeHistoryEntry(entry);
+    return true;
+  }
+
+  /**
+   * Duplicates one or more raster layers' tile data (e.g., single layer duplication or
+   * full multi-level folder subtree duplication) and records tile + layer structure
+   * changes as 1 atomic Undo step.
+   */
+  public duplicateLayersWithHistory(
+    sourceToClonePairs: ReadonlyArray<{sourceId: LayerId; cloneId: LayerId}>,
+    before: LayerStructureSnapshot,
+    after: LayerStructureSnapshot
+  ): boolean {
+    if (this.activeStroke) {
+      this.endStroke();
+    }
+
+    const entry: HistoryEntry = {
+      tiles: new Map(),
+      layerState: {
+        before: cloneLayerStructureSnapshot(before),
+        after: cloneLayerStructureSnapshot(after),
+      },
+    };
+
+    for (const {sourceId, cloneId} of sourceToClonePairs) {
+      if (!sourceId || !cloneId || sourceId === cloneId) continue;
+      const sourceMap = this.layerTiles.get(sourceId);
+      if (!sourceMap || sourceMap.size === 0) continue;
+
+      const destMap = this.ensureLayerMap(cloneId);
+      for (const [localKey, srcCanvas] of sourceMap.entries()) {
+        const {tx, ty} = parseTileLocalKey(localKey);
+        if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+
+        this.snapshotTileForHistory(entry, cloneId, tx, ty);
+        const cloneTile = createTileCanvas();
+        const cCtx = cloneTile.getContext('2d');
+        if (cCtx) {
+          cCtx.drawImage(srcCanvas, 0, 0);
+        }
+        const existing = destMap.get(localKey);
+        if (existing) {
+          releaseCanvasBackingStore(existing);
+        }
+        destMap.set(localKey, cloneTile);
+      }
+    }
+
+    this.invalidateCompositeCache();
+    this.finalizeHistoryEntry(entry);
+    return true;
+  }
+
+  /**
+   * Renders a lightweight transparent PNG thumbnail for a single raster layer
+   * (used for LayerPanel 32x24 previews). Returns null if the layer has no tiles.
+   */
+  public renderLayerThumbnailDataUrl(
+    layerId: LayerId,
+    outW = 64,
+    outH = 48
+  ): string | null {
+    const tileMap = this.layerTiles.get(layerId);
+    if (!tileMap || tileMap.size === 0) return null;
+
+    let minX = 0;
+    let minY = 0;
+    let width = 0;
+    let height = 0;
+
+    if (
+      this.pageBounds &&
+      this.pageBounds.width > 0 &&
+      this.pageBounds.height > 0
+    ) {
+      minX = 0;
+      minY = 0;
+      width = this.pageBounds.width;
+      height = this.pageBounds.height;
+    } else {
+      let minTx = Infinity;
+      let maxTx = -Infinity;
+      let minTy = Infinity;
+      let maxTy = -Infinity;
+      for (const localKey of tileMap.keys()) {
+        const {tx, ty} = parseTileLocalKey(localKey);
+        if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+        if (tx < minTx) minTx = tx;
+        if (tx > maxTx) maxTx = tx;
+        if (ty < minTy) minTy = ty;
+        if (ty > maxTy) maxTy = ty;
+      }
+      if (!Number.isFinite(minTx) || !Number.isFinite(minTy)) return null;
+      minX = minTx * TILE_SIZE;
+      minY = minTy * TILE_SIZE;
+      width = Math.max(TILE_SIZE, (maxTx - minTx + 1) * TILE_SIZE);
+      height = Math.max(TILE_SIZE, (maxTy - minTy + 1) * TILE_SIZE);
+    }
+
+    const c = document.createElement('canvas');
+    c.width = outW;
+    c.height = outH;
+    const ctx = c.getContext('2d');
+    if (!ctx) {
+      releaseCanvasBackingStore(c);
+      return null;
+    }
+
+    const pad = 2;
+    const availW = Math.max(1, outW - pad * 2);
+    const availH = Math.max(1, outH - pad * 2);
+    const scale = Math.min(availW / Math.max(1, width), availH / Math.max(1, height));
+    const drawW = width * scale;
+    const drawH = height * scale;
+    const offsetX = (outW - drawW) * 0.5 - minX * scale;
+    const offsetY = (outH - drawH) * 0.5 - minY * scale;
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'medium';
+    ctx.save();
+    ctx.setTransform(scale, 0, 0, scale, offsetX, offsetY);
+
+    const maxX = minX + width;
+    const maxY = minY + height;
+    let drewAny = false;
+    for (const [localKey, tileCanvas] of tileMap.entries()) {
+      const {tx, ty} = parseTileLocalKey(localKey);
+      if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+      const wx = tx * TILE_SIZE;
+      const wy = ty * TILE_SIZE;
+      if (
+        wx + TILE_SIZE < minX ||
+        wx > maxX ||
+        wy + TILE_SIZE < minY ||
+        wy > maxY
+      ) {
+        continue;
+      }
+      ctx.drawImage(tileCanvas, wx, wy);
+      drewAny = true;
+    }
+    ctx.restore();
+
+    const dataUrl = drewAny ? c.toDataURL('image/png') : null;
+    releaseCanvasBackingStore(c);
+    return dataUrl;
+  }
+
+  /**
    * Exports the full fixed page rect [0..pageWidth, 0..pageHeight] cleanly at native resolution
-   * (up to 6144px), embedding PNG pHYs DPI metadata when provided and falling back gracefully
-   * if a mobile browser rejects very large backing-store canvas allocations.
+   * (up to 6144px), respecting multi-level folders, blend modes, and clipping groups, embedding
+   * PNG pHYs DPI metadata when provided and falling back gracefully if a mobile browser rejects
+   * very large backing-store canvas allocations.
    */
   public async exportFullPageImage(params: {
     layers: LayerConfig[];
@@ -6071,7 +8985,10 @@ export class InfiniteCanvasEngine {
     backgroundColor: string;
     grid?: BoardGridSettings;
     includeGrid?: boolean;
+    tomboOverlay?: TomboOverlayConfig;
+    includeTombo?: boolean;
     dpi?: number;
+    jpegQuality?: number;
   }): Promise<{
     blob: Blob;
     width: number;
@@ -6086,7 +9003,10 @@ export class InfiniteCanvasEngine {
     const nativeW = Math.max(1, page.width);
     const nativeH = Math.max(1, page.height);
     const mime = params.format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const quality = params.format === 'jpeg' ? 0.92 : undefined;
+    const quality =
+      params.format === 'jpeg'
+        ? clamp(params.jpegQuality ?? 0.92, 0.5, 1)
+        : undefined;
 
     const renderToCanvas = async (
       targetW: number,
@@ -6107,12 +9027,15 @@ export class InfiniteCanvasEngine {
       const scaleY = targetH / nativeH;
       const isNativeOneToOne = targetW === nativeW && targetH === nativeH;
 
-      ctx.save();
-      if (!isNativeOneToOne) {
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.scale(scaleX, scaleY);
-      }
+      const applyPageTransform = (c: CanvasRenderingContext2D) => {
+        if (isNativeOneToOne) {
+          c.setTransform(1, 0, 0, 1, 0, 0);
+        } else {
+          c.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+          c.imageSmoothingEnabled = true;
+          c.imageSmoothingQuality = 'high';
+        }
+      };
 
       const pageBoundsWorld: WorldBounds = {
         minX: 0,
@@ -6122,33 +9045,65 @@ export class InfiniteCanvasEngine {
       };
 
       if (params.includeGrid && params.grid?.visible) {
+        ctx.save();
+        applyPageTransform(ctx);
         this.drawBoardGrid(ctx, pageBoundsWorld, scaleX, params.grid);
+        ctx.restore();
       }
 
       const tileRange = getTileRangeForBounds(pageBoundsWorld, 0);
-      for (const layer of params.layers) {
-        if (!layer.visible || layer.opacity <= 0) continue;
-        const tileMap = this.layerTiles.get(layer.id);
-        if (!tileMap || tileMap.size === 0) continue;
-        ctx.save();
-        ctx.globalAlpha = layer.opacity;
-        if (isNativeOneToOne) {
-          // Exact integer 1:1 coordinates eliminate subpixel seams and avoid extra full-page stitch RAM
-          for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
-            for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
-              const tile = tileMap.get(`${tx}:${ty}`);
-              if (!tile) continue;
-              ctx.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+      const tempPool: HTMLCanvasElement[] = [];
+      try {
+        this.compositeLayerTree({
+          destCtx: ctx,
+          canvasW: targetW,
+          canvasH: targetH,
+          layers: params.layers,
+          parentId: '',
+          applyTransform: applyPageTransform,
+          renderLayerContent: (c, layer, opacity, compositeOp) => {
+            const tileMap = this.layerTiles.get(layer.id);
+            if (!tileMap || tileMap.size === 0) return;
+            c.save();
+            c.globalAlpha = opacity;
+            c.globalCompositeOperation = compositeOp;
+            if (isNativeOneToOne) {
+              // Exact integer 1:1 coordinates eliminate subpixel seams and avoid extra full-page stitch RAM
+              for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+                for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+                  const tile = tileMap.get(tileLocalKey(tx, ty));
+                  if (!tile) continue;
+                  c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+                }
+              }
+            } else {
+              this.drawTileMapSeamless(c, tileMap, tileRange, {
+                maxStitchDim: 4096,
+              });
             }
-          }
-        } else {
-          this.drawTileMapSeamless(ctx, tileMap, tileRange, {
-            maxStitchDim: 4096,
-          });
+            c.restore();
+          },
+          tileRange,
+          ephemeralPool: tempPool,
+        });
+      } finally {
+        for (const sc of tempPool) {
+          releaseCanvasBackingStore(sc);
         }
+      }
+
+      if (params.includeTombo && params.tomboOverlay?.tombo.enabled) {
+        ctx.save();
+        applyPageTransform(ctx);
+        drawMangaTombo(ctx, {
+          pageWidth: nativeW,
+          pageHeight: nativeH,
+          dpi: params.tomboOverlay.dpi,
+          isSpread: params.tomboOverlay.isSpread,
+          tombo: params.tomboOverlay.tombo,
+        });
         ctx.restore();
       }
-      ctx.restore();
 
       const blob = await canvasToBlob(outCanvas, mime, quality);
       if (!blob || blob.size === 0) return null;
@@ -6235,31 +9190,904 @@ export class InfiniteCanvasEngine {
     ctx.fillStyle = backgroundColor || '#FFFFFF';
     ctx.fillRect(0, 0, thumbW, thumbH);
 
-    ctx.save();
-    ctx.scale(scale, scale);
+    const applyThumbTransform = (tCtx: CanvasRenderingContext2D) => {
+      tCtx.setTransform(scale, 0, 0, scale, 0, 0);
+    };
+
     const pageWorld: WorldBounds = {
       minX: 0,
       minY: 0,
       maxX: page.width,
       maxY: page.height,
     };
+    ctx.save();
+    applyThumbTransform(ctx);
     this.drawBoardGrid(ctx, pageWorld, scale, grid);
+    ctx.restore();
 
     const tileRange = getTileRangeForBounds(pageWorld, 0);
-    for (const layer of layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
-      if (!tileMap || tileMap.size === 0) continue;
-      ctx.save();
-      ctx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(ctx, tileMap, tileRange, {
-        maxStitchDim: 1536,
-        desiredScreenScale: scale,
+    const tempPool: HTMLCanvasElement[] = [];
+    try {
+      this.compositeLayerTree({
+        destCtx: ctx,
+        canvasW: thumbW,
+        canvasH: thumbH,
+        layers,
+        parentId: '',
+        applyTransform: applyThumbTransform,
+        renderLayerContent: (tCtx, layer, opacity, compositeOp) => {
+          const tileMap = this.layerTiles.get(layer.id);
+          if (!tileMap || tileMap.size === 0) return;
+          tCtx.save();
+          tCtx.globalAlpha = opacity;
+          tCtx.globalCompositeOperation = compositeOp;
+          this.drawTileMapSeamless(tCtx, tileMap, tileRange, {
+            maxStitchDim: 1536,
+            desiredScreenScale: scale,
+          });
+          tCtx.restore();
+        },
+        tileRange,
+        ephemeralPool: tempPool,
       });
+    } finally {
+      for (const sc of tempPool) {
+        releaseCanvasBackingStore(sc);
+      }
+    }
+    return c.toDataURL('image/jpeg', 0.78);
+  }
+
+  /**
+   * Synchronously composites a lightweight full-page snapshot onto an offscreen canvas
+   * (scaled so the long edge is at most maxLongSide, default 1080px, with even dimensions
+   * for clean VP8/VP9 video encoding). Caller owns the returned canvas and should reset
+   * its width/height to 0 after async JPEG encoding.
+   */
+  public capturePageSnapshotCanvas(
+    layers: LayerConfig[],
+    backgroundColor = '#FFFFFF',
+    grid?: BoardGridSettings,
+    maxLongSide = 1080
+  ): {canvas: HTMLCanvasElement; width: number; height: number} | null {
+    const page = this.pageBounds;
+    if (!page) return null;
+
+    const safeMaxSide = Math.max(64, Math.min(2160, Math.round(maxLongSide)));
+    const scale = Math.min(
+      1,
+      safeMaxSide / Math.max(page.width, page.height)
+    );
+    // Keep even dimensions (>= 16) so VP8/VP9 video encoders never introduce edge padding artifacts
+    const toEven = (v: number) => Math.max(16, Math.round(v / 2) * 2);
+    const snapW = Math.min(safeMaxSide, toEven(page.width * scale));
+    const snapH = Math.min(safeMaxSide, toEven(page.height * scale));
+    const scaleX = snapW / page.width;
+    const scaleY = snapH / page.height;
+
+    const c = document.createElement('canvas');
+    c.width = snapW;
+    c.height = snapH;
+    const ctx = c.getContext('2d');
+    if (!ctx) {
+      releaseCanvasBackingStore(c);
+      return null;
+    }
+
+    const tempPool: HTMLCanvasElement[] = [];
+    try {
+      ctx.fillStyle = backgroundColor || '#FFFFFF';
+      ctx.fillRect(0, 0, snapW, snapH);
+
+      const applySnapTransform = (tCtx: CanvasRenderingContext2D) => {
+        tCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      };
+
+      const pageWorld: WorldBounds = {
+        minX: 0,
+        minY: 0,
+        maxX: page.width,
+        maxY: page.height,
+      };
+      if (grid) {
+        ctx.save();
+        applySnapTransform(ctx);
+        this.drawBoardGrid(ctx, pageWorld, Math.min(scaleX, scaleY), grid);
+        ctx.restore();
+      }
+
+      const tileRange = getTileRangeForBounds(pageWorld, 0);
+      this.compositeLayerTree({
+        destCtx: ctx,
+        canvasW: snapW,
+        canvasH: snapH,
+        layers,
+        parentId: '',
+        applyTransform: applySnapTransform,
+        renderLayerContent: (tCtx, layer, opacity, compositeOp) => {
+          const tileMap = this.getEffectiveLayerTileMap(layer.id);
+          if (!tileMap || tileMap.size === 0) return;
+          tCtx.save();
+          tCtx.globalAlpha = opacity;
+          tCtx.globalCompositeOperation = compositeOp;
+          this.drawTileMapSeamless(tCtx, tileMap, tileRange, {
+            maxStitchDim: 2048,
+            desiredScreenScale: Math.min(scaleX, scaleY),
+          });
+          tCtx.restore();
+        },
+        tileRange,
+        ephemeralPool: tempPool,
+      });
+
+      return {canvas: c, width: snapW, height: snapH};
+    } catch (err) {
+      releaseCanvasBackingStore(c);
+      throw err;
+    } finally {
+      for (const sc of tempPool) {
+        releaseCanvasBackingStore(sc);
+      }
+    }
+  }
+
+  /**
+   * Captures a lightweight full-page composite snapshot as a JPEG Blob
+   * (scaled so the long edge is at most maxLongSide, default 1080px, with even dimensions
+   * for clean VP8/VP9 video encoding) for per-page timelapse recording.
+   */
+  public async capturePageSnapshotBlob(
+    layers: LayerConfig[],
+    backgroundColor = '#FFFFFF',
+    grid?: BoardGridSettings,
+    maxLongSide = 1080,
+    quality = 0.82
+  ): Promise<{blob: Blob; width: number; height: number} | null> {
+    const snap = this.capturePageSnapshotCanvas(
+      layers,
+      backgroundColor,
+      grid,
+      maxLongSide
+    );
+    if (!snap) return null;
+    try {
+      const blob = await new Promise<Blob | null>((resolve) => {
+        snap.canvas.toBlob(
+          (result) => resolve(result),
+          'image/jpeg',
+          Math.max(0.4, Math.min(0.95, quality))
+        );
+      });
+      if (!blob) return null;
+      return {blob, width: snap.width, height: snap.height};
+    } finally {
+      releaseCanvasBackingStore(snap.canvas);
+    }
+  }
+
+  /**
+   * Renders a single raster layer's tiles onto a page-sized 1:1 HTMLCanvasElement
+   * for PSD export. Returns null if the layer currently has no tiles.
+   */
+  public renderLayerToCanvas(
+    layerId: LayerId,
+    width: number,
+    height: number
+  ): HTMLCanvasElement | null {
+    return this.renderLayerToCanvasRegion(layerId, 0, 0, width, height);
+  }
+
+  public renderLayerToCanvasRegion(
+    layerId: LayerId,
+    srcX: number,
+    srcY: number,
+    width: number,
+    height: number
+  ): HTMLCanvasElement | null {
+    const tileMap = this.getEffectiveLayerTileMap(layerId);
+    if (!tileMap || tileMap.size === 0) return null;
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    const ox = Math.round(srcX);
+    const oy = Math.round(srcY);
+    const tileRange = getTileRangeForBounds(
+      {minX: ox, minY: oy, maxX: ox + w, maxY: oy + h},
+      0
+    );
+
+    let hasAnyTileInBounds = false;
+    for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+      for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+        if (tileMap.has(tileLocalKey(tx, ty))) {
+          hasAnyTileInBounds = true;
+          break;
+        }
+      }
+      if (hasAnyTileInBounds) break;
+    }
+    if (!hasAnyTileInBounds) return null;
+
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    const ctx = out.getContext('2d');
+    if (!ctx) return null;
+
+    for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+      for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+        const tile = tileMap.get(tileLocalKey(tx, ty));
+        if (!tile) continue;
+        ctx.drawImage(tile, tx * TILE_SIZE - ox, ty * TILE_SIZE - oy);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Exports the currently active page (full or left/right spread half) to a PSD Blob,
+   * optionally including a top `トンボガイド` layer when tombo is enabled.
+   */
+  public exportActivePageToPsdBlob(params: {
+    layers: LayerConfig[];
+    backgroundColor: string;
+    dpi: number;
+    isSpread: boolean;
+    slice?: 'full' | 'left' | 'right';
+    tombo?: MangaTomboSettings;
+    includeTomboLayer?: boolean;
+  }): Blob {
+    const page = this.pageBounds;
+    if (!page) {
+      throw new Error('固定ページモードではありません');
+    }
+    const fullW = Math.max(1, Math.round(page.width));
+    const fullH = Math.max(1, Math.round(page.height));
+    const slice = params.isSpread && params.slice ? params.slice : 'full';
+    const halfW = Math.max(1, Math.floor(fullW * 0.5));
+    const srcX = slice === 'right' ? halfW : 0;
+    const outW =
+      slice === 'left' ? halfW : slice === 'right' ? fullW - halfW : fullW;
+
+    const compositeCanvas = document.createElement('canvas');
+    compositeCanvas.width = outW;
+    compositeCanvas.height = fullH;
+    const cCtx = compositeCanvas.getContext('2d');
+    if (!cCtx) {
+      throw new Error('PSD合成キャンバスの生成に失敗しました');
+    }
+
+    cCtx.fillStyle = params.backgroundColor || '#FFFFFF';
+    cCtx.fillRect(0, 0, outW, fullH);
+
+    const regionWorld: WorldBounds = {
+      minX: srcX,
+      minY: 0,
+      maxX: srcX + outW,
+      maxY: fullH,
+    };
+    const tileRange = getTileRangeForBounds(regionWorld, 0);
+    const applyRegionTransform = (c: CanvasRenderingContext2D) => {
+      c.setTransform(1, 0, 0, 1, -srcX, 0);
+    };
+
+    const tempPool: HTMLCanvasElement[] = [];
+    let tomboCanvas: HTMLCanvasElement | null = null;
+    try {
+      this.compositeLayerTree({
+        destCtx: cCtx,
+        canvasW: outW,
+        canvasH: fullH,
+        layers: params.layers,
+        parentId: '',
+        applyTransform: applyRegionTransform,
+        renderLayerContent: (c, layer, opacity, compositeOp) => {
+          const tileMap = this.getEffectiveLayerTileMap(layer.id);
+          if (!tileMap || tileMap.size === 0) return;
+          c.save();
+          c.globalAlpha = opacity;
+          c.globalCompositeOperation = compositeOp;
+          for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+            for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+              const tile = tileMap.get(tileLocalKey(tx, ty));
+              if (!tile) continue;
+              c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+            }
+          }
+          c.restore();
+        },
+        tileRange,
+        ephemeralPool: tempPool,
+      });
+
+      const extraTopLayers: PsdExtraTopLayer[] = [];
+      if (params.includeTomboLayer && params.tombo?.enabled) {
+        tomboCanvas = renderTomboLayerCanvas({
+          pageWidth: fullW,
+          pageHeight: fullH,
+          dpi: params.dpi,
+          isSpread: params.isSpread,
+          tombo: params.tombo,
+          slice,
+        });
+        if (tomboCanvas) {
+          cCtx.setTransform(1, 0, 0, 1, 0, 0);
+          cCtx.drawImage(tomboCanvas, 0, 0);
+          extraTopLayers.push({
+            name: 'トンボガイド',
+            canvas: tomboCanvas,
+            opacity: 1,
+            visible: true,
+            locked: true,
+          });
+        }
+      }
+
+      return exportPageToPsdBlob({
+        width: outW,
+        height: fullH,
+        dpi: params.dpi,
+        backgroundColor: params.backgroundColor,
+        layers: params.layers,
+        renderLayerCanvas: (layerId) =>
+          this.renderLayerToCanvasRegion(layerId, srcX, 0, outW, fullH),
+        compositeCanvas,
+        extraTopLayers,
+      });
+    } finally {
+      for (const sc of tempPool) {
+        releaseCanvasBackingStore(sc);
+      }
+      if (tomboCanvas) {
+        releaseCanvasBackingStore(tomboCanvas);
+      }
+      releaseCanvasBackingStore(compositeCanvas);
+    }
+  }
+
+  /**
+   * Exports an arbitrary stored (non-active) page from its TileRecord[] to one or two
+   * PSD Blobs (supporting spread left/right splitting and optional `トンボガイド` layer).
+   */
+  public async exportArbitraryPageToPsdBlobs(params: {
+    pageWidth: number;
+    pageHeight: number;
+    layers: LayerConfig[];
+    backgroundColor: string;
+    dpi: number;
+    isSpread: boolean;
+    slices: readonly ('full' | 'left' | 'right')[];
+    tombo?: MangaTomboSettings;
+    includeTomboLayer?: boolean;
+    tiles: TileRecord[];
+  }): Promise<Blob[]> {
+    const fullW = Math.max(1, Math.round(params.pageWidth));
+    const fullH = Math.max(1, Math.round(params.pageHeight));
+    const halfW = Math.max(1, Math.floor(fullW * 0.5));
+
+    const tempLayerTiles = new Map<LayerId, Map<string, HTMLCanvasElement>>();
+    const allTempTileCanvases: HTMLCanvasElement[] = [];
+
+    try {
+      for (const rec of params.tiles) {
+        if (!rec.blob || rec.blob.size === 0) continue;
+        let bmp: ImageBitmap | null = null;
+        try {
+          if (typeof createImageBitmap === 'function') {
+            bmp = await createImageBitmap(rec.blob);
+          }
+        } catch {
+          bmp = null;
+        }
+        const tileCanvas = document.createElement('canvas');
+        tileCanvas.width = TILE_SIZE;
+        tileCanvas.height = TILE_SIZE;
+        const tCtx = tileCanvas.getContext('2d');
+        if (!tCtx) {
+          bmp?.close();
+          continue;
+        }
+        if (bmp) {
+          tCtx.drawImage(bmp, 0, 0);
+          bmp.close();
+        } else {
+          const url = URL.createObjectURL(rec.blob);
+          try {
+            const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const el = new Image();
+              el.onload = () => resolve(el);
+              el.onerror = () => reject(new Error('Tile load failed'));
+              el.src = url;
+            });
+            tCtx.drawImage(img, 0, 0);
+          } catch {
+            continue;
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        }
+        allTempTileCanvases.push(tileCanvas);
+        let lMap = tempLayerTiles.get(rec.layerId);
+        if (!lMap) {
+          lMap = new Map();
+          tempLayerTiles.set(rec.layerId, lMap);
+        }
+        lMap.set(tileLocalKey(rec.tx, rec.ty), tileCanvas);
+      }
+
+      const results: Blob[] = [];
+      for (const rawSlice of params.slices) {
+        const slice = params.isSpread ? rawSlice : 'full';
+        const srcX = slice === 'right' ? halfW : 0;
+        const outW =
+          slice === 'left' ? halfW : slice === 'right' ? fullW - halfW : fullW;
+
+        const compositeCanvas = document.createElement('canvas');
+        compositeCanvas.width = outW;
+        compositeCanvas.height = fullH;
+        const cCtx = compositeCanvas.getContext('2d');
+        if (!cCtx) {
+          throw new Error('PSD合成キャンバスの生成に失敗しました');
+        }
+        cCtx.fillStyle = params.backgroundColor || '#FFFFFF';
+        cCtx.fillRect(0, 0, outW, fullH);
+
+        const regionWorld: WorldBounds = {
+          minX: srcX,
+          minY: 0,
+          maxX: srcX + outW,
+          maxY: fullH,
+        };
+        const tileRange = getTileRangeForBounds(regionWorld, 0);
+        const applyRegionTransform = (c: CanvasRenderingContext2D) => {
+          c.setTransform(1, 0, 0, 1, -srcX, 0);
+        };
+
+        const tempPool: HTMLCanvasElement[] = [];
+        let tomboCanvas: HTMLCanvasElement | null = null;
+        try {
+          this.compositeLayerTree({
+            destCtx: cCtx,
+            canvasW: outW,
+            canvasH: fullH,
+            layers: params.layers,
+            parentId: '',
+            applyTransform: applyRegionTransform,
+            renderLayerContent: (c, layer, opacity, compositeOp) => {
+              const tileMap = tempLayerTiles.get(layer.id);
+              if (!tileMap || tileMap.size === 0) return;
+              c.save();
+              c.globalAlpha = opacity;
+              c.globalCompositeOperation = compositeOp;
+              for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+                for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+                  const tile = tileMap.get(tileLocalKey(tx, ty));
+                  if (!tile) continue;
+                  c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+                }
+              }
+              c.restore();
+            },
+            tileRange,
+            ephemeralPool: tempPool,
+          });
+
+          const extraTopLayers: PsdExtraTopLayer[] = [];
+          if (params.includeTomboLayer && params.tombo?.enabled) {
+            tomboCanvas = renderTomboLayerCanvas({
+              pageWidth: fullW,
+              pageHeight: fullH,
+              dpi: params.dpi,
+              isSpread: params.isSpread,
+              tombo: params.tombo,
+              slice,
+            });
+            if (tomboCanvas) {
+              cCtx.setTransform(1, 0, 0, 1, 0, 0);
+              cCtx.drawImage(tomboCanvas, 0, 0);
+              extraTopLayers.push({
+                name: 'トンボガイド',
+                canvas: tomboCanvas,
+                opacity: 1,
+                visible: true,
+                locked: true,
+              });
+            }
+          }
+
+          const blob = exportPageToPsdBlob({
+            width: outW,
+            height: fullH,
+            dpi: params.dpi,
+            backgroundColor: params.backgroundColor,
+            layers: params.layers,
+            renderLayerCanvas: (layerId) => {
+              const tileMap = tempLayerTiles.get(layerId);
+              if (!tileMap || tileMap.size === 0) return null;
+              let hasAny = false;
+              for (let ty = tileRange.minTy; ty <= tileRange.maxTy && !hasAny; ty++) {
+                for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+                  if (tileMap.has(tileLocalKey(tx, ty))) {
+                    hasAny = true;
+                    break;
+                  }
+                }
+              }
+              if (!hasAny) return null;
+              const lc = document.createElement('canvas');
+              lc.width = outW;
+              lc.height = fullH;
+              const lCtx = lc.getContext('2d');
+              if (!lCtx) return null;
+              for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+                for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+                  const tile = tileMap.get(tileLocalKey(tx, ty));
+                  if (!tile) continue;
+                  lCtx.drawImage(tile, tx * TILE_SIZE - srcX, ty * TILE_SIZE);
+                }
+              }
+              return lc;
+            },
+            compositeCanvas,
+            extraTopLayers,
+          });
+          results.push(blob);
+        } finally {
+          for (const sc of tempPool) {
+            releaseCanvasBackingStore(sc);
+          }
+          if (tomboCanvas) {
+            releaseCanvasBackingStore(tomboCanvas);
+          }
+          releaseCanvasBackingStore(compositeCanvas);
+        }
+      }
+      return results;
+    } finally {
+      for (const tc of allTempTileCanvases) {
+        releaseCanvasBackingStore(tc);
+      }
+    }
+  }
+
+  /**
+   * Renders a full-page composite canvas (either 1:1 for PSD merged preview or
+   * aspect-fitted to maxDim for the floating Navigator sub-view).
+   */
+  public renderFullPageCompositeCanvas(params: {
+    layers: LayerConfig[];
+    includeBackground: boolean;
+    backgroundColor: string;
+    grid?: BoardGridSettings;
+    includeGrid?: boolean;
+    maxDim?: number;
+  }): HTMLCanvasElement | null {
+    const page = this.pageBounds;
+    if (!page) return null;
+    const nativeW = Math.max(1, page.width);
+    const nativeH = Math.max(1, page.height);
+    const scale =
+      params.maxDim && params.maxDim > 0
+        ? Math.min(1, params.maxDim / Math.max(nativeW, nativeH))
+        : 1;
+    const outW = Math.max(16, Math.round(nativeW * scale));
+    const outH = Math.max(16, Math.round(nativeH * scale));
+    const isOneToOne = outW === nativeW && outH === nativeH;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    if (params.includeBackground) {
+      ctx.fillStyle = params.backgroundColor || '#FFFFFF';
+      ctx.fillRect(0, 0, outW, outH);
+    }
+
+    const scaleX = outW / nativeW;
+    const scaleY = outH / nativeH;
+    const applyTransform = (c: CanvasRenderingContext2D) => {
+      if (isOneToOne) {
+        c.setTransform(1, 0, 0, 1, 0, 0);
+      } else {
+        c.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+        c.imageSmoothingEnabled = true;
+        c.imageSmoothingQuality = 'high';
+      }
+    };
+
+    const pageWorld: WorldBounds = {
+      minX: 0,
+      minY: 0,
+      maxX: nativeW,
+      maxY: nativeH,
+    };
+
+    if (params.includeGrid && params.grid?.visible) {
+      ctx.save();
+      applyTransform(ctx);
+      this.drawBoardGrid(ctx, pageWorld, scaleX, params.grid);
       ctx.restore();
     }
-    ctx.restore();
-    return c.toDataURL('image/jpeg', 0.78);
+
+    const tileRange = getTileRangeForBounds(pageWorld, 0);
+    const tempPool: HTMLCanvasElement[] = [];
+    try {
+      this.compositeLayerTree({
+        destCtx: ctx,
+        canvasW: outW,
+        canvasH: outH,
+        layers: params.layers,
+        parentId: '',
+        applyTransform,
+        renderLayerContent: (c, layer, opacity, compositeOp) => {
+          const tileMap = this.getEffectiveLayerTileMap(layer.id);
+          if (!tileMap || tileMap.size === 0) return;
+          c.save();
+          c.globalAlpha = opacity;
+          c.globalCompositeOperation = compositeOp;
+          if (isOneToOne) {
+            for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+              for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+                const tile = tileMap.get(tileLocalKey(tx, ty));
+                if (!tile) continue;
+                c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+              }
+            }
+          } else {
+            this.drawTileMapSeamless(c, tileMap, tileRange, {
+              maxStitchDim: 2048,
+              desiredScreenScale: scaleX,
+            });
+          }
+          c.restore();
+        },
+        tileRange,
+        ephemeralPool: tempPool,
+      });
+    } finally {
+      for (const sc of tempPool) {
+        releaseCanvasBackingStore(sc);
+      }
+    }
+    return canvas;
+  }
+
+  /**
+   * Renders an arbitrary stored page from its TileRecord[] into a PNG/JPEG Blob
+   * at full page resolution without disturbing the currently active page state.
+   */
+  public async exportArbitraryPageFromTiles(params: {
+    pageWidth: number;
+    pageHeight: number;
+    layers: LayerConfig[];
+    backgroundColor: string;
+    grid?: BoardGridSettings;
+    includeBackground: boolean;
+    includeGrid?: boolean;
+    tomboOverlay?: TomboOverlayConfig;
+    includeTombo?: boolean;
+    format: ExportFormat;
+    jpegQuality?: number;
+    dpi?: number;
+    tiles: TileRecord[];
+  }): Promise<Blob> {
+    const nativeW = Math.max(1, Math.round(params.pageWidth));
+    const nativeH = Math.max(1, Math.round(params.pageHeight));
+    const mime = params.format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const quality =
+      params.format === 'jpeg'
+        ? clamp(params.jpegQuality ?? 0.92, 0.5, 1)
+        : undefined;
+
+    // Decode TileRecord blobs into a temporary per-layer map
+    const tempLayerTiles = new Map<LayerId, Map<string, HTMLCanvasElement>>();
+    const allTempTileCanvases: HTMLCanvasElement[] = [];
+
+    try {
+      for (const rec of params.tiles) {
+        if (!rec.blob || rec.blob.size === 0) continue;
+        let bmp: ImageBitmap | null = null;
+        try {
+          if (typeof createImageBitmap === 'function') {
+            bmp = await createImageBitmap(rec.blob);
+          }
+        } catch {
+          bmp = null;
+        }
+        const tileCanvas = document.createElement('canvas');
+        tileCanvas.width = TILE_SIZE;
+        tileCanvas.height = TILE_SIZE;
+        const tCtx = tileCanvas.getContext('2d');
+        if (!tCtx) {
+          bmp?.close();
+          continue;
+        }
+        if (bmp) {
+          tCtx.drawImage(bmp, 0, 0);
+          bmp.close();
+        } else {
+          const url = URL.createObjectURL(rec.blob);
+          try {
+            const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const el = new Image();
+              el.onload = () => resolve(el);
+              el.onerror = () => reject(new Error('Tile load failed'));
+              el.src = url;
+            });
+            tCtx.drawImage(img, 0, 0);
+          } catch {
+            // Skip corrupt tile gracefully
+            continue;
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        }
+        allTempTileCanvases.push(tileCanvas);
+        let lMap = tempLayerTiles.get(rec.layerId);
+        if (!lMap) {
+          lMap = new Map();
+          tempLayerTiles.set(rec.layerId, lMap);
+        }
+        lMap.set(tileLocalKey(rec.tx, rec.ty), tileCanvas);
+      }
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = nativeW;
+      outCanvas.height = nativeH;
+      const ctx = outCanvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('ページ出力用キャンバスの生成に失敗しました');
+      }
+
+      if (params.includeBackground || params.format === 'jpeg') {
+        ctx.fillStyle = params.backgroundColor || '#FFFFFF';
+        ctx.fillRect(0, 0, nativeW, nativeH);
+      }
+
+      const pageWorld: WorldBounds = {
+        minX: 0,
+        minY: 0,
+        maxX: nativeW,
+        maxY: nativeH,
+      };
+      const identityTransform = (c: CanvasRenderingContext2D) => {
+        c.setTransform(1, 0, 0, 1, 0, 0);
+      };
+
+      if (params.includeGrid && params.grid?.visible) {
+        ctx.save();
+        identityTransform(ctx);
+        this.drawBoardGrid(ctx, pageWorld, 1, params.grid);
+        ctx.restore();
+      }
+
+      const tileRange = getTileRangeForBounds(pageWorld, 0);
+      const tempPool: HTMLCanvasElement[] = [];
+      try {
+        this.compositeLayerTree({
+          destCtx: ctx,
+          canvasW: nativeW,
+          canvasH: nativeH,
+          layers: params.layers,
+          parentId: '',
+          applyTransform: identityTransform,
+          renderLayerContent: (c, layer, opacity, compositeOp) => {
+            const tileMap = tempLayerTiles.get(layer.id);
+            if (!tileMap || tileMap.size === 0) return;
+            c.save();
+            c.globalAlpha = opacity;
+            c.globalCompositeOperation = compositeOp;
+            for (let ty = tileRange.minTy; ty <= tileRange.maxTy; ty++) {
+              for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+                const tile = tileMap.get(tileLocalKey(tx, ty));
+                if (!tile) continue;
+                c.drawImage(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+              }
+            }
+            c.restore();
+          },
+          tileRange,
+          ephemeralPool: tempPool,
+        });
+      } finally {
+        for (const sc of tempPool) {
+          releaseCanvasBackingStore(sc);
+        }
+      }
+
+      if (params.includeTombo && params.tomboOverlay?.tombo.enabled) {
+        ctx.save();
+        identityTransform(ctx);
+        drawMangaTombo(ctx, {
+          pageWidth: nativeW,
+          pageHeight: nativeH,
+          dpi: params.tomboOverlay.dpi,
+          isSpread: params.tomboOverlay.isSpread,
+          tombo: params.tomboOverlay.tombo,
+        });
+        ctx.restore();
+      }
+
+      const rawBlob = await canvasToBlob(outCanvas, mime, quality);
+      releaseCanvasBackingStore(outCanvas);
+      if (!rawBlob || rawBlob.size === 0) {
+        throw new Error('ページ画像のエンコードに失敗しました');
+      }
+      if (params.format === 'png' && params.dpi && params.dpi > 0) {
+        return await injectPngDpi(rawBlob, params.dpi);
+      }
+      return rawBlob;
+    } finally {
+      for (const tc of allTempTileCanvases) {
+        releaseCanvasBackingStore(tc);
+      }
+    }
+  }
+
+  /**
+   * Slices a full-page HTMLCanvasElement into non-empty 512x512 PNG TileRecords
+   * ready to be persisted via SketchbookStorageAdapter.savePageTilesBatch().
+   */
+  public async sliceCanvasToTileRecords(
+    boardId: string,
+    layerId: LayerId,
+    canvas: HTMLCanvasElement
+  ): Promise<TileRecord[]> {
+    const w = canvas.width;
+    const h = canvas.height;
+    if (w <= 0 || h <= 0) return [];
+    const maxTx = Math.floor((w - 1) / TILE_SIZE);
+    const maxTy = Math.floor((h - 1) / TILE_SIZE);
+    const now = Date.now();
+    const out: TileRecord[] = [];
+
+    const tileCanvas = document.createElement('canvas');
+    tileCanvas.width = TILE_SIZE;
+    tileCanvas.height = TILE_SIZE;
+    const tCtx = tileCanvas.getContext('2d', {willReadFrequently: true});
+    if (!tCtx) return [];
+
+    try {
+      for (let ty = 0; ty <= maxTy; ty++) {
+        for (let tx = 0; tx <= maxTx; tx++) {
+          const sx = tx * TILE_SIZE;
+          const sy = ty * TILE_SIZE;
+          const sw = Math.min(TILE_SIZE, w - sx);
+          const sh = Math.min(TILE_SIZE, h - sy);
+          if (sw <= 0 || sh <= 0) continue;
+
+          tCtx.clearRect(0, 0, TILE_SIZE, TILE_SIZE);
+          tCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+          const data = tCtx.getImageData(0, 0, sw, sh).data;
+          let hasAlpha = false;
+          for (let i = 3; i < data.length; i += 4) {
+            if (data[i] !== 0) {
+              hasAlpha = true;
+              break;
+            }
+          }
+          if (!hasAlpha) continue;
+
+          const blob = await canvasToBlob(tileCanvas, 'image/png');
+          if (!blob || blob.size === 0) continue;
+          out.push({
+            key: makeTileDbKey(boardId, layerId, tx, ty),
+            boardId,
+            layerId,
+            tx,
+            ty,
+            blob,
+            updatedAt: now,
+          });
+        }
+      }
+    } finally {
+      releaseCanvasBackingStore(tileCanvas);
+    }
+
+    return out;
   }
 
   private schedulePersist(): void {

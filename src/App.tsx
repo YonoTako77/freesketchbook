@@ -6,7 +6,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import {EyeOff, ImagePlus, Lock} from 'lucide-react';
+import {EyeOff, FlipHorizontal2, ImagePlus, Lock} from 'lucide-react';
 import {
   BoardGridSettings,
   BoardRecord,
@@ -20,29 +20,54 @@ import {
   ExportScope,
   FIXED_LAYER_IDS,
   GlobalPressureSettings,
+  LayerBlendMode,
   LayerConfig,
+  LayerDropPlacement,
   LayerId,
   MAX_BRUSH_SIZE,
   MIN_BRUSH_SIZE,
   MIN_LAYERS,
   RulerSettings,
   SelectionLayerScope,
+  TileRecord,
   ToolBrushProfileMap,
   ToolType,
+  DEFAULT_MOVE_LAYER_SETTINGS,
+  MoveLayerSettings,
+  MoveSlotTool,
   brushSizeToPreviewDotPx,
+  canonicalizeLayerTreeOrder,
+  collectEditableRasterLayerIdsFromSelection,
+  collectLayerSubtreeRange,
+  collectSelectedSubtreeIds,
   createDefaultCamera,
+  createDefaultLayers,
   createDefaultRulerSettings,
   createDefaultToolBrushProfiles,
+  createNextFolder,
   createNextLayer,
+  deduplicateSelectedLayerRoots,
+  getActiveRulerInstance,
   getBrushProfileKey,
+  groupSelectedLayersIntoNewFolder,
   isLayerEditable,
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
+  isMoveSlotTool,
   makeTileDbKey,
+  moveLayerBlockByDrop,
+  moveLayerBlocksByDrop,
   normalizeHistoryLimit,
+  persistedPageRulersToRulerSettings,
   reindexLayers,
   resolveBoardGridSettings,
   resolveRulerSettings,
   resolveSelectionTargetLayerIds,
   resolveToolBrushProfileMap,
+  rulerSettingsToPersistedPageRulers,
+  stepMoveLayerBlock,
+  stepMoveLayerBlocks,
+  syncRulerSettingsFromActive,
 } from './types/board';
 import {
   deleteCustomBrush,
@@ -84,7 +109,13 @@ import {
   ClipboardSelectionData,
   InfiniteCanvasEngine,
   LayerStructureSnapshot,
+  TomboOverlayConfig,
 } from './engine/InfiniteCanvasEngine';
+import {
+  MangaPanelInsertOptions,
+  computeMangaPanelRects,
+  renderMangaPanelsToCanvas,
+} from './engine/mangaEngine';
 import {
   computeAutoFitWorldSize,
   decodeImageFileToCanvas,
@@ -129,6 +160,7 @@ import {
   buildRectWorldPolygon,
   createIdentityTransform,
   createSelectionRegion,
+  getAffineWorldCorners,
   getConstrainedScreenRect,
   pointInPolygon,
   worldDeltaToLocalAxes,
@@ -144,7 +176,22 @@ import {BrushStudioModal} from './components/BrushStudioModal';
 import {ClipboardPasteBar} from './components/ClipboardPasteBar';
 import {CropSelectionOverlay} from './components/CropSelectionOverlay';
 import {DataTransferModal} from './components/DataTransferModal';
-import {ExportModal} from './components/ExportModal';
+import {ExportModal, SequentialExportOptions} from './components/ExportModal';
+import {CanvasNavigatorWindow} from './components/CanvasNavigatorWindow';
+import {ColorPickerWindow} from './components/ColorPickerWindow';
+import {ReferenceImageWindow} from './components/ReferenceImageWindow';
+import {TextInsertModal} from './components/TextInsertModal';
+import {TimelapseModal} from './components/TimelapseModal';
+import {
+  TIMELAPSE_JPEG_QUALITY,
+  TIMELAPSE_MAX_LONG_SIDE,
+  appendTimelapseFrame,
+  clearTimelapseFrames,
+  clearTimelapseFramesForPages,
+  getTimelapseStats,
+} from './storage/timelapseStorage';
+import {importPsdFile} from './engine/psdCodec';
+import {createZipBlob} from './engine/zipWriter';
 import {
   DEFAULT_IMAGE_TRIM_SPEC,
   ImageTrimSpec,
@@ -166,11 +213,28 @@ import {
   ActiveTransformSession,
   SelectionOverlay,
 } from './components/SelectionOverlay';
+import {LayerAdjustmentPanel} from './components/LayerAdjustmentPanel';
 import {ShortcutSettingsModal} from './components/ShortcutSettingsModal';
 import {UnifiedEdgeDock} from './components/UnifiedEdgeDock';
 import {PageOverviewModal} from './components/PageOverviewModal';
 import {SketchbookDrawer} from './components/SketchbookDrawer';
 import {SketchbookResizeModal} from './components/SketchbookResizeModal';
+import {MangaTomboModal} from './components/MangaTomboModal';
+import {MangaPanelTemplateModal} from './components/MangaPanelTemplateModal';
+import {DrawingGuideTemplateModal} from './components/DrawingGuideTemplateModal';
+import {
+  PsdExportModal,
+  PsdExportModalOptions,
+} from './components/PsdExportModal';
+import {
+  LayerAdjustmentKind,
+  LayerAdjustmentSpec,
+} from './engine/layerAdjustmentEngine';
+import {
+  DrawingGuideMode,
+  DrawingGuideOptions,
+  renderDrawingGuideToCanvas,
+} from './engine/drawingGuideEngine';
 import {
   buildShirobrushFilename,
   exportCustomBrushesToShirobrushBlob,
@@ -179,6 +243,8 @@ import {
 } from './engine/brushImporters';
 import {
   MAX_SKETCHBOOK_LAYERS,
+  MangaBindingDirection,
+  MangaTomboSettings,
   ResizeAnchor,
   SketchbookPageRecord,
   SketchbookRecord,
@@ -192,7 +258,10 @@ import {
   createNewSketchbook,
   createNewSketchbookPage,
   generatePageId,
+  normalizeMangaBindingDirection,
   resolveBookDpi,
+  resolvePageDimensions,
+  resolvePageTombo,
 } from './types/sketchbook';
 import {
   InitializedSketchbookStorage,
@@ -238,6 +307,96 @@ const GLOBAL_PRESSURE_STORAGE_KEY = 'shirobook-global-pressure-v1';
 const TOOL_PROFILES_STORAGE_KEY = 'shirobook-tool-profiles-v1';
 const HISTORY_LIMIT_STORAGE_KEY = 'shirobook-history-limit-v1';
 const RULER_SETTINGS_STORAGE_KEY = 'shirobook-ruler-settings-v1';
+const FILL_SETTINGS_STORAGE_KEY = 'shirobook-fill-settings-v1';
+const RECENT_COLORS_STORAGE_KEY = 'shirobook-recent-colors-v1';
+const MAX_RECENT_COLORS = 12;
+
+interface PersistedFillSettings {
+  fillTolerance: number;
+  fillGapClose: number;
+  fillExpand: number;
+}
+
+function loadInitialFillSettings(): PersistedFillSettings {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(FILL_SETTINGS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<PersistedFillSettings>;
+        const tol = Number(parsed.fillTolerance);
+        const gap = Number(parsed.fillGapClose);
+        const exp = Number(parsed.fillExpand);
+        return {
+          fillTolerance: Number.isFinite(tol) ? clamp(Math.round(tol), 0, 100) : 28,
+          fillGapClose: Number.isFinite(gap) ? clamp(Math.round(gap), 0, 10) : 0,
+          fillExpand: Number.isFinite(exp) ? clamp(Math.round(exp), -3, 5) : 1,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return {fillTolerance: 28, fillGapClose: 0, fillExpand: 1};
+}
+
+function saveFillSettingsToStorage(settings: PersistedFillSettings): void {
+  try {
+    window.localStorage.setItem(
+      FILL_SETTINGS_STORAGE_KEY,
+      JSON.stringify(settings)
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function normalizeRecentColorHex(hex: string): string | null {
+  const trimmed = (hex || '').trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return `#${trimmed.toLowerCase()}`;
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(trimmed)) {
+    return `#${trimmed[0]}${trimmed[0]}${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}`.toLowerCase();
+  }
+  return null;
+}
+
+function loadInitialRecentColors(): string[] {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(RECENT_COLORS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const out: string[] = [];
+          for (const item of parsed) {
+            if (typeof item !== 'string') continue;
+            const norm = normalizeRecentColorHex(item);
+            if (norm && !out.includes(norm)) {
+              out.push(norm);
+              if (out.length >= MAX_RECENT_COLORS) break;
+            }
+          }
+          return out;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return [];
+}
+
+function saveRecentColorsToStorage(colors: readonly string[]): void {
+  try {
+    window.localStorage.setItem(
+      RECENT_COLORS_STORAGE_KEY,
+      JSON.stringify(colors.slice(0, MAX_RECENT_COLORS))
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function loadInitialHistoryLimit(): number {
   if (typeof window !== 'undefined') {
@@ -446,6 +605,12 @@ export default function App() {
   // Active page view-model & camera state
   const [activeBoard, setActiveBoard] = useState<BoardRecord | null>(null);
   const [activeLayerId, setActiveLayerId] = useState<LayerId>('layer-1');
+  const [selectedLayerIds, setSelectedLayerIds] = useState<LayerId[]>([
+    'layer-1',
+  ]);
+  const selectedLayerIdsRef = useRef<LayerId[]>(selectedLayerIds);
+  selectedLayerIdsRef.current = selectedLayerIds;
+  const selectionAnchorLayerIdRef = useRef<LayerId | null>('layer-1');
   const [camera, setCamera] = useState<CameraState>(createDefaultCamera);
 
   // Sketchbook state
@@ -511,6 +676,7 @@ export default function App() {
   const [brushSettings, setBrushSettings] = useState<BrushSettings>(() => {
     const initialPen = toolProfilesRef.current['pen-pencil'];
     const initialAirbrush = toolProfilesRef.current.spray;
+    const initialFill = loadInitialFillSettings();
     return {
       color: '#111827',
       size: initialPen.size,
@@ -523,7 +689,9 @@ export default function App() {
       airbrushGrain: initialAirbrush.airbrushGrain ?? 0,
       airbrushBlurStrength: initialAirbrush.airbrushBlurStrength ?? 0.55,
       fillMode: 'bucket',
-      fillTolerance: 28,
+      fillTolerance: initialFill.fillTolerance,
+      fillGapClose: initialFill.fillGapClose,
+      fillExpand: initialFill.fillExpand,
       selectionShape: 'lasso',
       eyedropperSource: 'all',
       smoothing: initialPen.smoothing,
@@ -540,6 +708,24 @@ export default function App() {
     };
   });
 
+  // Recently used colors (max 12, auto-recorded on draw/fill/gradient/eyedropper)
+  const [recentColors, setRecentColors] = useState<string[]>(
+    loadInitialRecentColors
+  );
+  const recordRecentColor = useCallback((hex: string) => {
+    const norm = normalizeRecentColorHex(hex);
+    if (!norm) return;
+    setRecentColors((prev) => {
+      if (prev[0] === norm) return prev;
+      const next = [norm, ...prev.filter((c) => c !== norm)].slice(
+        0,
+        MAX_RECENT_COLORS
+      );
+      saveRecentColorsToStorage(next);
+      return next;
+    });
+  }, []);
+
   // History flags & configurable limit
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -550,6 +736,12 @@ export default function App() {
   );
   const historyLimitRef = useRef(historyLimit);
   historyLimitRef.current = historyLimit;
+  const [layerThumbVersion, setLayerThumbVersion] = useState(0);
+  const copiedFolderRef = useRef<{
+    boardId: string;
+    rootIds: LayerId[];
+    copiedAt: number;
+  } | null>(null);
 
   // Unified single-edge dock & modal states
   const [isTouchDevice, setIsTouchDevice] = useState<boolean>(detectTouchDevice);
@@ -562,6 +754,66 @@ export default function App() {
   const [isDockCollapsed, setIsDockCollapsed] = useState(false);
   const [activePopover, setActivePopover] = useState<DockPopover>(null);
   const [isActivelyDrawing, setIsActivelyDrawing] = useState(false);
+  const [lastMoveSlotTool, setLastMoveSlotTool] = useState<MoveSlotTool>('hand');
+  const [moveLayerSettings, setMoveLayerSettings] = useState<MoveLayerSettings>(
+    () => {
+      if (typeof window === 'undefined') return {...DEFAULT_MOVE_LAYER_SETTINGS};
+      try {
+        const raw = window.localStorage.getItem(
+          'shirobook-move-layer-settings-v1'
+        );
+        if (!raw) return {...DEFAULT_MOVE_LAYER_SETTINGS};
+        const parsed = JSON.parse(raw) as Partial<MoveLayerSettings>;
+        return {
+          autoSelectOnTouch: Boolean(parsed.autoSelectOnTouch),
+          selectParentFolder: Boolean(parsed.selectParentFolder),
+        };
+      } catch {
+        return {...DEFAULT_MOVE_LAYER_SETTINGS};
+      }
+    }
+  );
+  const moveLayerSettingsRef = useRef(moveLayerSettings);
+  moveLayerSettingsRef.current = moveLayerSettings;
+  const handleUpdateMoveLayerSettings = useCallback(
+    (partial: Partial<MoveLayerSettings>) => {
+      setMoveLayerSettings((prev) => {
+        const next: MoveLayerSettings = {...prev, ...partial};
+        moveLayerSettingsRef.current = next;
+        try {
+          window.localStorage.setItem(
+            'shirobook-move-layer-settings-v1',
+            JSON.stringify(next)
+          );
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+    },
+    []
+  );
+  const [layerMoveHud, setLayerMoveHud] = useState<{
+    dx: number;
+    dy: number;
+    count: number;
+    axisLocked: 'x' | 'y' | null;
+  } | null>(null);
+  const layerMoveHudTimerRef = useRef<number | null>(null);
+  const flashLayerMoveHud = useCallback(
+    (dx: number, dy: number, count: number, axisLocked: 'x' | 'y' | null = null) => {
+      if (layerMoveHudTimerRef.current !== null) {
+        window.clearTimeout(layerMoveHudTimerRef.current);
+        layerMoveHudTimerRef.current = null;
+      }
+      setLayerMoveHud({dx, dy, count, axisLocked});
+      layerMoveHudTimerRef.current = window.setTimeout(() => {
+        layerMoveHudTimerRef.current = null;
+        setLayerMoveHud(null);
+      }, 1150);
+    },
+    []
+  );
   const finalizeCanvasInteractionsRef = useRef<
     ((commitDraw?: boolean) => void) | null
   >(null);
@@ -582,9 +834,40 @@ export default function App() {
   >(null);
   const [showBoardDrawer, setShowBoardDrawer] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showTimelapseModal, setShowTimelapseModal] = useState(false);
+  const [timelapseFrameCount, setTimelapseFrameCount] = useState(0);
+  const [timelapseFrameVersion, setTimelapseFrameVersion] = useState(0);
+  const timelapseEncodeQueueRef = useRef<
+    Array<{
+      pageId: string;
+      canvas: HTMLCanvasElement;
+      width: number;
+      height: number;
+    }>
+  >([]);
+  const timelapseDrainPromiseRef = useRef<Promise<void> | null>(null);
+  const timelapseMicrotaskPageIdRef = useRef<string | null>(null);
+  const timelapseEpochRef = useRef(0);
+  const [isNavigatorOpen, setIsNavigatorOpen] = useState(false);
+  const [isColorWindowOpen, setIsColorWindowOpen] = useState(false);
+  const [isReferenceWindowOpen, setIsReferenceWindowOpen] = useState(false);
+  const [showTextInsertModal, setShowTextInsertModal] = useState(false);
   const [showShortcutModal, setShowShortcutModal] = useState(false);
   const [showPressureCurveModal, setShowPressureCurveModal] = useState(false);
   const [showDataTransferModal, setShowDataTransferModal] = useState(false);
+  const [drawingGuideModalMode, setDrawingGuideModalMode] =
+    useState<DrawingGuideMode | null>(null);
+  const [layerAdjustmentState, setLayerAdjustmentState] = useState<{
+    kind: LayerAdjustmentKind;
+    targetLayerIds: LayerId[];
+    boardId: string;
+    layerName: string;
+    histogram: number[];
+    rawHistogramBins: number[];
+    hasSelection: boolean;
+  } | null>(null);
+  const layerAdjustmentStateRef = useRef(layerAdjustmentState);
+  layerAdjustmentStateRef.current = layerAdjustmentState;
   const [isExportingMigrationBrushes, setIsExportingMigrationBrushes] =
     useState(false);
   const [showBrushStudioModal, setShowBrushStudioModal] = useState(false);
@@ -744,6 +1027,13 @@ export default function App() {
     trimSpec: ImageTrimSpec;
   } | null>(null);
   const [showImageTrimModal, setShowImageTrimModal] = useState(false);
+  const [showMangaTomboModal, setShowMangaTomboModal] = useState(false);
+  const [showMangaPanelModal, setShowMangaPanelModal] = useState(false);
+  const [showPsdExportModal, setShowPsdExportModal] = useState(false);
+  const [psdModalMeta, setPsdModalMeta] = useState<{
+    spreadPageCount: number;
+    anyTomboEnabled: boolean;
+  }>({spreadPageCount: 0, anyTomboEnabled: false});
 
   const resolvedSelectionTargetLayerIds = useMemo(() => {
     if (!activeBoard) return [];
@@ -770,7 +1060,13 @@ export default function App() {
     showPressureCurveModal ||
     showDataTransferModal ||
     showBrushStudioModal ||
-    showImageTrimModal;
+    showImageTrimModal ||
+    showTextInsertModal ||
+    showTimelapseModal ||
+    showMangaTomboModal ||
+    showMangaPanelModal ||
+    Boolean(drawingGuideModalMode) ||
+    showPsdExportModal;
 
   // Live refs for 60fps pointer/RAF loops without stale closures
   const cameraRef = useRef(camera);
@@ -1020,10 +1316,13 @@ export default function App() {
     });
   }, [showToast]);
 
+  const pageRulerSaveTimerRef = useRef<number | null>(null);
+
   const handleUpdateRulerSettings = useCallback(
     (updater: (prev: RulerSettings) => RulerSettings) => {
       setRulerSettings((prev) => {
         const next = resolveRulerSettings(updater(prev));
+        rulerSettingsRef.current = next;
         try {
           window.localStorage.setItem(
             RULER_SETTINGS_STORAGE_KEY,
@@ -1032,6 +1331,31 @@ export default function App() {
         } catch {
           // ignore storage errors
         }
+
+        // Persist per-page rulers onto the active page record (debounced for drag smoothness)
+        const curPage = activePageRef.current;
+        const adapter = storageAdapterRef.current;
+        if (curPage && adapter) {
+          const persisted = rulerSettingsToPersistedPageRulers(next);
+          const updatedPage: SketchbookPageRecord = {
+            ...curPage,
+            pageRulers: persisted,
+            updatedAt: Date.now(),
+          };
+          activePageRef.current = updatedPage;
+          if (pageRulerSaveTimerRef.current !== null) {
+            window.clearTimeout(pageRulerSaveTimerRef.current);
+          }
+          pageRulerSaveTimerRef.current = window.setTimeout(() => {
+            pageRulerSaveTimerRef.current = null;
+            const latestPage = activePageRef.current;
+            const latestAdapter = storageAdapterRef.current;
+            if (latestPage && latestAdapter && latestPage.id === updatedPage.id) {
+              void latestAdapter.savePage(latestPage);
+            }
+          }, 160);
+        }
+
         return next;
       });
     },
@@ -1045,14 +1369,43 @@ export default function App() {
       24,
       (Math.min(vp.vw, vp.vh) * 0.22) / Math.max(0.05, cam.zoom)
     );
-    handleUpdateRulerSettings((prev) => ({
-      ...prev,
-      centerX: cam.x,
-      centerY: cam.y,
-      ellipseRx: !prev.initializedOnCanvas ? targetRadius : prev.ellipseRx,
-      ellipseRy: !prev.initializedOnCanvas ? targetRadius : prev.ellipseRy,
-      initializedOnCanvas: true,
-    }));
+    handleUpdateRulerSettings((prev) => {
+      const active = getActiveRulerInstance(prev);
+      if (!active) {
+        return {
+          ...prev,
+          centerX: cam.x,
+          centerY: cam.y,
+          ellipseRx: !prev.initializedOnCanvas ? targetRadius : prev.ellipseRx,
+          ellipseRy: !prev.initializedOnCanvas ? targetRadius : prev.ellipseRy,
+          initializedOnCanvas: true,
+        };
+      }
+      const dx = cam.x - active.centerX;
+      const dy = cam.y - active.centerY;
+      const nextRulers = prev.rulers.map((r) => {
+        if (r.id !== active.id) return r;
+        return {
+          ...r,
+          centerX: cam.x,
+          centerY: cam.y,
+          ellipseRx: !prev.initializedOnCanvas ? targetRadius : r.ellipseRx,
+          ellipseRy: !prev.initializedOnCanvas ? targetRadius : r.ellipseRy,
+          vp1X: r.type === 4 ? r.vp1X + dx : r.vp1X,
+          vp1Y: r.type === 4 ? r.vp1Y + dy : r.vp1Y,
+          ...(r.type === 4 &&
+          typeof r.vp2X === 'number' &&
+          typeof r.vp2Y === 'number'
+            ? {vp2X: r.vp2X + dx, vp2Y: r.vp2Y + dy}
+            : {}),
+        };
+      });
+      return syncRulerSettingsFromActive({
+        ...prev,
+        rulers: nextRulers,
+        initializedOnCanvas: true,
+      });
+    });
   }, [handleUpdateRulerSettings]);
 
   const isStraightLineKeyHeld = useCallback(
@@ -1189,12 +1542,17 @@ export default function App() {
       activeGradientDraftRef.current = null;
       setActiveGradientDraft(null);
       requestRender();
-      if (committed && !silent) {
-        showToast('グラデーションを適用しました');
+      if (committed) {
+        for (let i = draft.stops.length - 1; i >= 0; i--) {
+          recordRecentColor(draft.stops[i].color);
+        }
+        if (!silent) {
+          showToast('グラデーションを適用しました');
+        }
       }
       return committed;
     },
-    [requestRender, showToast]
+    [recordRecentColor, requestRender, showToast]
   );
 
   const cancelActiveGradientDraft = useCallback(() => {
@@ -1290,9 +1648,14 @@ export default function App() {
         layers: board.layers,
         backgroundColor: board.backgroundColor,
         grid: board.grid,
+        pageRulers: rulerSettingsToPersistedPageRulers(rulerSettingsRef.current),
         thumbnailDataUrl: nextThumb,
         updatedAt: now,
       };
+      if (pageRulerSaveTimerRef.current !== null) {
+        window.clearTimeout(pageRulerSaveTimerRef.current);
+        pageRulerSaveTimerRef.current = null;
+      }
       activePageRef.current = nextPage;
       setActivePage(nextPage);
       void adapter.savePage(nextPage);
@@ -1376,6 +1739,160 @@ export default function App() {
     [cancelDeferredThumbnailUpdate, persistBoardMetadata]
   );
 
+  const releaseTimelapseCanvas = useCallback((c: HTMLCanvasElement) => {
+    c.width = 0;
+    c.height = 0;
+  }, []);
+
+  const clearTimelapseQueue = useCallback(() => {
+    timelapseEpochRef.current += 1;
+    timelapseMicrotaskPageIdRef.current = null;
+    const queued = timelapseEncodeQueueRef.current.splice(0);
+    for (const item of queued) {
+      releaseTimelapseCanvas(item.canvas);
+    }
+  }, [releaseTimelapseCanvas]);
+
+  const drainTimelapseQueue = useCallback((): Promise<void> => {
+    if (timelapseDrainPromiseRef.current) {
+      return timelapseDrainPromiseRef.current;
+    }
+    const promise = (async () => {
+      try {
+        while (timelapseEncodeQueueRef.current.length > 0) {
+          const item = timelapseEncodeQueueRef.current.shift();
+          if (!item) break;
+          const epochAtStart = timelapseEpochRef.current;
+          let blob: Blob | null = null;
+          try {
+            blob = await new Promise<Blob | null>((resolve) => {
+              item.canvas.toBlob(
+                (result) => resolve(result),
+                'image/jpeg',
+                TIMELAPSE_JPEG_QUALITY
+              );
+            });
+          } finally {
+            releaseTimelapseCanvas(item.canvas);
+          }
+          if (!blob || blob.size === 0) continue;
+          // Drop in-flight frame if queue was explicitly cleared (e.g. "記録をクリア")
+          if (timelapseEpochRef.current !== epochAtStart) continue;
+          const res = await appendTimelapseFrame(
+            item.pageId,
+            blob,
+            item.width,
+            item.height
+          );
+          if (activePageRef.current?.id === item.pageId) {
+            setTimelapseFrameCount(res.count);
+            setTimelapseFrameVersion((v) => v + 1);
+          }
+        }
+      } finally {
+        timelapseDrainPromiseRef.current = null;
+        if (timelapseEncodeQueueRef.current.length > 0) {
+          void drainTimelapseQueue();
+        }
+      }
+    })();
+    timelapseDrainPromiseRef.current = promise;
+    return promise;
+  }, [releaseTimelapseCanvas]);
+
+  const enqueueTimelapseSnapshotSync = useCallback(
+    (targetPageId: string) => {
+      const page = activePageRef.current;
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (
+        !page ||
+        !board ||
+        !engine ||
+        page.id !== targetPageId ||
+        board.id !== targetPageId ||
+        !page.timelapseEnabled
+      ) {
+        return;
+      }
+      const snap = engine.capturePageSnapshotCanvas(
+        board.layers,
+        board.backgroundColor,
+        resolveBoardGridSettings(board.grid),
+        TIMELAPSE_MAX_LONG_SIDE
+      );
+      if (!snap) return;
+
+      const MAX_ENCODE_QUEUE = 3;
+      const queue = timelapseEncodeQueueRef.current;
+      if (queue.length >= MAX_ENCODE_QUEUE) {
+        // Coalesce only when ultra-fast strokes outpace async JPEG encoding
+        const replaced = queue[queue.length - 1];
+        if (replaced) {
+          releaseTimelapseCanvas(replaced.canvas);
+        }
+        queue[queue.length - 1] = {
+          pageId: targetPageId,
+          canvas: snap.canvas,
+          width: snap.width,
+          height: snap.height,
+        };
+      } else {
+        queue.push({
+          pageId: targetPageId,
+          canvas: snap.canvas,
+          width: snap.width,
+          height: snap.height,
+        });
+      }
+      void drainTimelapseQueue();
+    },
+    [drainTimelapseQueue, releaseTimelapseCanvas]
+  );
+
+  const scheduleTimelapseCommitCapture = useCallback(
+    (pageId: string) => {
+      if (
+        !activePageRef.current ||
+        activePageRef.current.id !== pageId ||
+        !activePageRef.current.timelapseEnabled
+      ) {
+        return;
+      }
+      if (timelapseMicrotaskPageIdRef.current === pageId) {
+        return;
+      }
+      timelapseMicrotaskPageIdRef.current = pageId;
+      queueMicrotask(() => {
+        if (timelapseMicrotaskPageIdRef.current !== pageId) return;
+        timelapseMicrotaskPageIdRef.current = null;
+        enqueueTimelapseSnapshotSync(pageId);
+      });
+    },
+    [enqueueTimelapseSnapshotSync]
+  );
+
+  const flushTimelapseQueue = useCallback(async () => {
+    const pendingMicrotaskPageId = timelapseMicrotaskPageIdRef.current;
+    if (pendingMicrotaskPageId) {
+      timelapseMicrotaskPageIdRef.current = null;
+      enqueueTimelapseSnapshotSync(pendingMicrotaskPageId);
+    }
+    while (
+      timelapseDrainPromiseRef.current ||
+      timelapseEncodeQueueRef.current.length > 0
+    ) {
+      await drainTimelapseQueue();
+    }
+  }, [drainTimelapseQueue, enqueueTimelapseSnapshotSync]);
+
+  const onCanvasCommitHandlerRef = useRef<() => void>(() => {});
+  onCanvasCommitHandlerRef.current = () => {
+    const current = activeBoardRef.current;
+    if (!current) return;
+    scheduleTimelapseCommitCapture(current.id);
+  };
+
   const onDirtyChangeHandlerRef = useRef<() => void>(() => {});
   onDirtyChangeHandlerRef.current = () => {
     const current = activeBoardRef.current;
@@ -1389,8 +1906,9 @@ export default function App() {
   useEffect(() => {
     return () => {
       cancelDeferredThumbnailUpdate();
+      clearTimelapseQueue();
     };
-  }, [cancelDeferredThumbnailUpdate]);
+  }, [cancelDeferredThumbnailUpdate, clearTimelapseQueue]);
 
   const scheduleBoardSave = useCallback(
     (board: BoardRecord, updateThumb = false) => {
@@ -1433,6 +1951,7 @@ export default function App() {
             setActiveImageSource(null);
             setShowImageTrimModal(false);
           }
+          await flushTimelapseQueue();
           transformHistoryRef.current = {undo: [], redo: []};
           setTransformHistoryCounts({undo: 0, redo: 0});
           if (activeBoardRef.current && activePageRef.current) {
@@ -1440,18 +1959,12 @@ export default function App() {
           }
           await engine.flushDirtyTiles();
         } else {
+          clearTimelapseQueue();
           transformSessionRef.current = null;
           setTransformSession(null);
           transformHistoryRef.current = {undo: [], redo: []};
           setTransformHistoryCounts({undo: 0, redo: 0});
         }
-
-        engine.setPageBounds({width: book.pageWidth, height: book.pageHeight});
-        engine.setTileStorageBridge({
-          loadTiles: (pid) => adapter.loadPageTiles(book.id, pid),
-          saveTilesBatch: (toSave, toDelete) =>
-            adapter.savePageTilesBatch(book.id, targetPageId, toSave, toDelete),
-        });
 
         let page = await adapter.loadPage(book.id, targetPageId);
         if (!page) {
@@ -1462,6 +1975,14 @@ export default function App() {
           await adapter.savePage(page);
         }
 
+        const pageDims = resolvePageDimensions(book, page);
+        engine.setPageBounds({width: pageDims.width, height: pageDims.height});
+        engine.setTileStorageBridge({
+          loadTiles: (pid) => adapter.loadPageTiles(book.id, pid),
+          saveTilesBatch: (toSave, toDelete) =>
+            adapter.savePageTilesBatch(book.id, targetPageId, toSave, toDelete),
+        });
+
         const liveVw = Math.max(
           1,
           Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
@@ -1470,7 +1991,7 @@ export default function App() {
           1,
           Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
         );
-        const fitCamera = computeBookFitCamera(book, liveVw, liveVh);
+        const fitCamera = computeBookFitCamera(book, liveVw, liveVh, page);
 
         let updatedBook =
           activeBookRef.current &&
@@ -1513,11 +2034,36 @@ export default function App() {
         setActiveLayerId(firstLayerId);
         setSelectionCustomLayerIds(page.layers.map((l) => l.id));
 
+        // Restore page-specific rulers (Qt .shirobook compatible pageRulers)
+        if (pageRulerSaveTimerRef.current !== null) {
+          window.clearTimeout(pageRulerSaveTimerRef.current);
+          pageRulerSaveTimerRef.current = null;
+        }
+        const restoredRulers = persistedPageRulersToRulerSettings(
+          page.pageRulers,
+          pageDims.width,
+          pageDims.height,
+          {
+            angleSnap15: rulerSettingsRef.current.angleSnap15,
+            straightLineMode: rulerSettingsRef.current.straightLineMode,
+            straightLineAngleSnap15:
+              rulerSettingsRef.current.straightLineAngleSnap15,
+          }
+        );
+        rulerSettingsRef.current = restoredRulers;
+        setRulerSettings(restoredRulers);
+
         await engine.loadBoard(page.id);
+        setTimelapseFrameCount(0);
+        void getTimelapseStats(page.id).then((stats) => {
+          if (activePageRef.current?.id === page.id) {
+            setTimelapseFrameCount(stats.count);
+          }
+        });
         setMemoryAdvisory(
           computeSketchbookMemoryAdvisory({
-            pageWidth: updatedBook.pageWidth,
-            pageHeight: updatedBook.pageHeight,
+            pageWidth: pageDims.width,
+            pageHeight: pageDims.height,
             layerCount: page.layers.length,
             activeTileCount: engine.getTotalActiveTileCount(),
             isTouchDevice,
@@ -1529,7 +2075,46 @@ export default function App() {
         setIsPageTransitioning(false);
       }
     },
-    [isTouchDevice, persistBoardMetadata, requestRender]
+    [
+      clearTimelapseQueue,
+      flushTimelapseQueue,
+      isTouchDevice,
+      persistBoardMetadata,
+      requestRender,
+    ]
+  );
+
+  const handleToggleTimelapseRecording = useCallback(
+    async (enabled: boolean) => {
+      const adapter = storageAdapterRef.current;
+      const curPage = activePageRef.current;
+      if (!adapter || !curPage) return;
+
+      const nextPage: SketchbookPageRecord = {
+        ...curPage,
+        timelapseEnabled: enabled,
+        updatedAt: Date.now(),
+      };
+      activePageRef.current = nextPage;
+      setActivePage(nextPage);
+      await adapter.savePage(nextPage);
+
+      if (enabled) {
+        showToast('このページのタイムラプス記録を ON にしました');
+        const stats = await getTimelapseStats(nextPage.id);
+        if (activePageRef.current?.id === nextPage.id) {
+          setTimelapseFrameCount(stats.count);
+          if (stats.count === 0) {
+            enqueueTimelapseSnapshotSync(nextPage.id);
+            await flushTimelapseQueue();
+          }
+        }
+      } else {
+        await flushTimelapseQueue();
+        showToast('このページのタイムラプス記録を OFF にしました');
+      }
+    },
+    [enqueueTimelapseSnapshotSync, flushTimelapseQueue, showToast]
   );
 
   // Initialize Engine once
@@ -1543,9 +2128,13 @@ export default function App() {
         setCanRedo(eng.canRedo());
         setUndoCount(eng.getUndoCount());
         setRedoCount(eng.getRedoCount());
+        setLayerThumbVersion((v) => v + 1);
       },
       onDirtyChange: () => {
         onDirtyChangeHandlerRef.current();
+      },
+      onCanvasCommit: () => {
+        onCanvasCommitHandlerRef.current();
       },
     });
   }
@@ -1674,6 +2263,16 @@ export default function App() {
     const engine = engineRef.current;
     const board = activeBoardRef.current;
     if (!canvas || !engine || !board) return;
+    const book = activeBookRef.current;
+    const page = activePageRef.current;
+    const tomboOverlay: TomboOverlayConfig | undefined =
+      book && page
+        ? {
+            tombo: resolvePageTombo(book, page),
+            dpi: resolveBookDpi(book),
+            isSpread: Boolean(page.isSpread),
+          }
+        : undefined;
     const t0 = performance.now();
     engine.renderToViewport(
       canvas,
@@ -1683,7 +2282,10 @@ export default function App() {
       board.layers,
       board.backgroundColor,
       resolveBoardGridSettings(board.grid),
-      {desynchronized: globalPressureRef.current.desynchronizedCanvas}
+      {
+        desynchronized: globalPressureRef.current.desynchronizedCanvas,
+        tomboOverlay,
+      }
     );
     const t1 = performance.now();
     lastViewportRenderMsRef.current = t1 - t0;
@@ -1712,8 +2314,11 @@ export default function App() {
         return;
       }
       const book = activeBookRef.current;
+      const dims = book
+        ? resolvePageDimensions(book, activePageRef.current)
+        : null;
       const isHighResPage =
-        book !== null && book.pageWidth * book.pageHeight >= 4_500_000;
+        dims !== null && dims.width * dims.height >= 4_500_000;
       const now = performance.now();
       const sinceLastPaint = now - lastViewportRenderAtRef.current;
       if (
@@ -1798,8 +2403,19 @@ export default function App() {
     if (!session) return null;
     const src =
       session.mode === 'image' ? activeImageSourceRef.current : null;
+    const pc = session.transform.perspectiveCorners;
     return {
-      transform: {...session.transform},
+      transform: {
+        ...session.transform,
+        perspectiveCorners: pc
+          ? {
+              nw: {...pc.nw},
+              ne: {...pc.ne},
+              se: {...pc.se},
+              sw: {...pc.sw},
+            }
+          : null,
+      },
       trimSpec: src ? {...src.trimSpec} : undefined,
     };
   }, []);
@@ -1808,8 +2424,19 @@ export default function App() {
     (snap: {transform: SelectionTransform; trimSpec?: ImageTrimSpec} | null) => {
       if (!snap) return;
       const stack = transformHistoryRef.current;
+      const pc = snap.transform.perspectiveCorners;
       stack.undo.push({
-        transform: {...snap.transform},
+        transform: {
+          ...snap.transform,
+          perspectiveCorners: pc
+            ? {
+                nw: {...pc.nw},
+                ne: {...pc.ne},
+                se: {...pc.se},
+                sw: {...pc.sw},
+              }
+            : null,
+        },
         trimSpec: snap.trimSpec ? {...snap.trimSpec} : undefined,
       });
       if (stack.undo.length > 50) {
@@ -2059,6 +2686,12 @@ export default function App() {
     };
   }, []);
 
+  // Keep engine alphaLock metadata synchronized whenever board layers change
+  useEffect(() => {
+    if (!activeBoard) return;
+    engineRef.current?.syncLayerMetadata(activeBoard.layers);
+  }, [activeBoard?.layers]);
+
   // Keep paste destination layer aligned with the newly active board/page
   useEffect(() => {
     if (!activeBoard) return;
@@ -2067,19 +2700,102 @@ export default function App() {
       (l) => l.id === activeLayerIdRef.current
     );
     const fallback =
-      (activeLayerObj && isLayerEditable(activeLayerObj)
+      (activeLayerObj && isLayerEditable(activeLayerObj, activeBoard.layers)
         ? activeLayerObj
-        : activeBoard.layers.find((l) => isLayerEditable(l))) ??
-      activeBoard.layers[0];
+        : activeBoard.layers.find((l) =>
+            isLayerEditable(l, activeBoard.layers)
+          )) ?? activeBoard.layers[0];
     if (fallback) {
       pasteTargetLayerIdRef.current = fallback.id;
       setPasteTargetLayerId(fallback.id);
     }
   }, [activeBoard?.id]);
 
+  // Keep multi-selection normalized whenever activeBoard or activeLayerId changes (page switch, Undo/Redo, add/delete)
+  useEffect(() => {
+    if (!activeBoard) return;
+    const validIds = new Set(activeBoard.layers.map((l) => l.id));
+    setSelectedLayerIds((prev) => {
+      const filtered = prev.filter((id) => validIds.has(id));
+      if (filtered.length === 0 || !filtered.includes(activeLayerId)) {
+        const next = validIds.has(activeLayerId)
+          ? [activeLayerId]
+          : activeBoard.layers[0]
+            ? [activeBoard.layers[0].id]
+            : [];
+        selectedLayerIdsRef.current = next;
+        selectionAnchorLayerIdRef.current = next[0] ?? null;
+        return next;
+      }
+      if (filtered.length !== prev.length) {
+        selectedLayerIdsRef.current = filtered;
+        return filtered;
+      }
+      return prev;
+    });
+  }, [activeBoard?.id, activeBoard?.layers, activeLayerId]);
+
   const handleSelectLayer = useCallback(
-    (id: LayerId) => {
-      if (id !== activeLayerIdRef.current) {
+    (
+      id: LayerId,
+      mode: 'single' | 'toggle' | 'range' = 'single',
+      orderedDisplayIds?: readonly LayerId[]
+    ) => {
+      const board = activeBoardRef.current;
+      const layers = board?.layers ?? [];
+      if (!layers.some((l) => l.id === id)) return;
+
+      const curSelected = selectedLayerIdsRef.current.filter((sid) =>
+        layers.some((l) => l.id === sid)
+      );
+
+      let nextSelected: LayerId[];
+      let nextActive: LayerId = id;
+
+      if (mode === 'toggle') {
+        if (curSelected.includes(id)) {
+          if (curSelected.length <= 1) {
+            nextSelected = [id];
+            nextActive = id;
+          } else {
+            nextSelected = curSelected.filter((sid) => sid !== id);
+            nextActive =
+              activeLayerIdRef.current === id
+                ? nextSelected[nextSelected.length - 1]
+                : activeLayerIdRef.current;
+          }
+        } else {
+          nextSelected = [...curSelected, id];
+          nextActive = id;
+          selectionAnchorLayerIdRef.current = id;
+        }
+      } else if (mode === 'range') {
+        const displayOrder =
+          orderedDisplayIds && orderedDisplayIds.length > 0
+            ? orderedDisplayIds
+            : [...layers].reverse().map((l) => l.id);
+        const anchorId =
+          selectionAnchorLayerIdRef.current &&
+          displayOrder.includes(selectionAnchorLayerIdRef.current)
+            ? selectionAnchorLayerIdRef.current
+            : activeLayerIdRef.current;
+        const aIdx = displayOrder.indexOf(anchorId);
+        const bIdx = displayOrder.indexOf(id);
+        if (aIdx >= 0 && bIdx >= 0) {
+          const lo = Math.min(aIdx, bIdx);
+          const hi = Math.max(aIdx, bIdx);
+          nextSelected = displayOrder.slice(lo, hi + 1);
+        } else {
+          nextSelected = [id];
+        }
+        nextActive = id;
+      } else {
+        nextSelected = [id];
+        nextActive = id;
+        selectionAnchorLayerIdRef.current = id;
+      }
+
+      if (nextActive !== activeLayerIdRef.current) {
         if (transformSessionRef.current) {
           commitActiveTransform(true);
         }
@@ -2087,14 +2803,15 @@ export default function App() {
           commitActiveGradientDraft(true);
         }
       }
-      setActiveLayerId(id);
+      selectedLayerIdsRef.current = nextSelected;
+      setSelectedLayerIds(nextSelected);
+      activeLayerIdRef.current = nextActive;
+      setActiveLayerId(nextActive);
       if (!pasteTargetManuallySetRef.current) {
-        const layerObj = activeBoardRef.current?.layers.find(
-          (l) => l.id === id
-        );
-        if (layerObj && isLayerEditable(layerObj)) {
-          pasteTargetLayerIdRef.current = id;
-          setPasteTargetLayerId(id);
+        const layerObj = layers.find((l) => l.id === nextActive);
+        if (layerObj && isLayerEditable(layerObj, layers)) {
+          pasteTargetLayerIdRef.current = nextActive;
+          setPasteTargetLayerId(nextActive);
         }
       }
     },
@@ -2543,11 +3260,19 @@ export default function App() {
 
   // Dynamic layer mutations (1 to MAX_LAYERS)
   const updateActiveBoardLayers = useCallback(
-    (updater: (layer: LayerConfig) => LayerConfig) => {
+    (
+      updater: (layer: LayerConfig) => LayerConfig,
+      options?: {invalidateComposite?: boolean}
+    ) => {
       setActiveBoard((prev) => {
         if (!prev) return prev;
         const nextLayers = prev.layers.map(updater);
         const updated = {...prev, layers: nextLayers, updatedAt: Date.now()};
+        activeBoardRef.current = updated;
+        engineRef.current?.syncLayerMetadata(nextLayers);
+        if (options?.invalidateComposite !== false) {
+          engineRef.current?.invalidateCompositeCache();
+        }
         scheduleBoardSave(updated, true);
         return updated;
       });
@@ -2570,16 +3295,35 @@ export default function App() {
       layers: board.layers.map((l) => ({...l})),
       activeLayerId: activeLayerIdRef.current,
     };
-    const newLayer = createNextLayer(board.layers);
     const activeIdx = board.layers.findIndex(
       (l) => l.id === activeLayerIdRef.current
     );
-    const insertAt = activeIdx >= 0 ? activeIdx + 1 : board.layers.length;
-    const nextLayers = reindexLayers([
-      ...board.layers.slice(0, insertAt),
-      newLayer,
-      ...board.layers.slice(insertAt),
-    ]);
+    const activeLayer = activeIdx >= 0 ? board.layers[activeIdx] : null;
+    const targetParentId = activeLayer?.isFolder
+      ? activeLayer.id
+      : (activeLayer?.parentFolderId ?? '');
+    const newLayer = createNextLayer(board.layers, targetParentId);
+
+    let draftLayers: LayerConfig[];
+    if (activeLayer?.isFolder && activeIdx >= 0) {
+      // Insert as topmost child inside the selected folder and auto-expand it
+      const expandedLayers = board.layers.map((l, idx) =>
+        idx === activeIdx ? {...l, folderExpanded: true} : l
+      );
+      draftLayers = [
+        ...expandedLayers.slice(0, activeIdx),
+        newLayer,
+        ...expandedLayers.slice(activeIdx),
+      ];
+    } else {
+      const insertAt = activeIdx >= 0 ? activeIdx + 1 : board.layers.length;
+      draftLayers = [
+        ...board.layers.slice(0, insertAt),
+        newLayer,
+        ...board.layers.slice(insertAt),
+      ];
+    }
+    const nextLayers = canonicalizeLayerTreeOrder(draftLayers);
     const afterSnapshot: LayerStructureSnapshot = {
       layers: nextLayers.map((l) => ({...l})),
       activeLayerId: newLayer.id,
@@ -2588,6 +3332,8 @@ export default function App() {
       beforeSnapshot,
       afterSnapshot
     );
+    engineRef.current?.syncLayerMetadata(nextLayers);
+    engineRef.current?.invalidateCompositeCache();
 
     const updated: BoardRecord = {
       ...board,
@@ -2629,19 +3375,780 @@ export default function App() {
     showToast,
   ]);
 
+  const handleAddFolder = useCallback(() => {
+    const board = activeBoardRef.current;
+    if (!board) return;
+    if (board.layers.length >= effectiveMaxLayers) {
+      showToast(`レイヤー・フォルダは最大 ${effectiveMaxLayers} 個まで追加できます`);
+      return;
+    }
+    if (transformSessionRef.current) {
+      commitActiveTransform(true);
+    }
+    const beforeSnapshot: LayerStructureSnapshot = {
+      layers: board.layers.map((l) => ({...l})),
+      activeLayerId: activeLayerIdRef.current,
+    };
+
+    const curSelected = selectedLayerIdsRef.current.filter((sid) =>
+      board.layers.some((l) => l.id === sid)
+    );
+    const isMultiGroup = curSelected.length > 1;
+    let newFolder: LayerConfig;
+    let nextLayers: LayerConfig[];
+
+    if (isMultiGroup) {
+      const grouped = groupSelectedLayersIntoNewFolder(
+        board.layers,
+        curSelected
+      );
+      if (!grouped) return;
+      newFolder = grouped.folder;
+      nextLayers = grouped.layers;
+    } else {
+      const activeIdx = board.layers.findIndex(
+        (l) => l.id === activeLayerIdRef.current
+      );
+      const activeLayer = activeIdx >= 0 ? board.layers[activeIdx] : null;
+      const targetParentId = activeLayer?.isFolder
+        ? activeLayer.id
+        : (activeLayer?.parentFolderId ?? '');
+      newFolder = createNextFolder(board.layers, targetParentId);
+
+      let draftLayers: LayerConfig[];
+      if (activeLayer?.isFolder && activeIdx >= 0) {
+        const expandedLayers = board.layers.map((l, idx) =>
+          idx === activeIdx ? {...l, folderExpanded: true} : l
+        );
+        draftLayers = [
+          ...expandedLayers.slice(0, activeIdx),
+          newFolder,
+          ...expandedLayers.slice(activeIdx),
+        ];
+      } else {
+        const insertAt = activeIdx >= 0 ? activeIdx + 1 : board.layers.length;
+        draftLayers = [
+          ...board.layers.slice(0, insertAt),
+          newFolder,
+          ...board.layers.slice(insertAt),
+        ];
+      }
+      nextLayers = canonicalizeLayerTreeOrder(draftLayers);
+    }
+
+    const afterSnapshot: LayerStructureSnapshot = {
+      layers: nextLayers.map((l) => ({...l})),
+      activeLayerId: newFolder.id,
+    };
+    engineRef.current?.recordLayerStructureChange(
+      beforeSnapshot,
+      afterSnapshot
+    );
+    engineRef.current?.syncLayerMetadata(nextLayers);
+    engineRef.current?.invalidateCompositeCache();
+
+    const updated: BoardRecord = {
+      ...board,
+      layers: nextLayers,
+      updatedAt: Date.now(),
+    };
+    activeBoardRef.current = updated;
+    setActiveBoard(updated);
+    scheduleBoardSave(updated, true);
+
+    activeLayerIdRef.current = newFolder.id;
+    setActiveLayerId(newFolder.id);
+    selectedLayerIdsRef.current = [newFolder.id];
+    setSelectedLayerIds([newFolder.id]);
+    selectionAnchorLayerIdRef.current = newFolder.id;
+
+    if (activeBookRef.current && engineRef.current) {
+      setMemoryAdvisory(
+        computeSketchbookMemoryAdvisory({
+          pageWidth: activeBookRef.current.pageWidth,
+          pageHeight: activeBookRef.current.pageHeight,
+          layerCount: nextLayers.length,
+          activeTileCount: engineRef.current.getTotalActiveTileCount(),
+          isTouchDevice,
+        })
+      );
+    }
+    requestRender();
+    showToast(
+      isMultiGroup
+        ? `選択中の${curSelected.length}件を「${newFolder.name}」にまとめました`
+        : `${newFolder.name} を作成しました`
+    );
+  }, [
+    commitActiveTransform,
+    effectiveMaxLayers,
+    isTouchDevice,
+    requestRender,
+    scheduleBoardSave,
+    showToast,
+  ]);
+
+  /**
+   * Auto-creates a new normal raster layer as the topmost child inside `folderId`
+   * (expanding the folder if collapsed) so image paste / image insert onto a selected
+   * folder succeeds smoothly without allowing direct brush drawing on folders.
+   */
+  const createAutoChildLayerInFolder = useCallback(
+    (folderId: LayerId): LayerConfig | null => {
+      const board = activeBoardRef.current;
+      if (!board) return null;
+      const folderIdx = board.layers.findIndex((l) => l.id === folderId);
+      if (folderIdx < 0) return null;
+      const folder = board.layers[folderIdx];
+      if (!folder.isFolder) return null;
+      if (!isLayerEffectivelyVisible(folder, board.layers)) {
+        showToast(`${folder.name} は非表示です（表示ONで追加できます）`);
+        return null;
+      }
+      if (isLayerEffectivelyLocked(folder, board.layers)) {
+        showToast(`${folder.name} はロック中です（ロック解除で追加できます）`);
+        return null;
+      }
+      if (board.layers.length >= effectiveMaxLayers) {
+        showToast(
+          `レイヤーは最大 ${effectiveMaxLayers} 枚までのためフォルダ内に自動作成できません`
+        );
+        return null;
+      }
+
+      const beforeSnapshot: LayerStructureSnapshot = {
+        layers: board.layers.map((l) => ({...l})),
+        activeLayerId: activeLayerIdRef.current,
+      };
+      const newLayer = createNextLayer(board.layers, folder.id);
+      const expandedLayers = board.layers.map((l, idx) =>
+        idx === folderIdx ? {...l, folderExpanded: true} : l
+      );
+      const draftLayers = [
+        ...expandedLayers.slice(0, folderIdx),
+        newLayer,
+        ...expandedLayers.slice(folderIdx),
+      ];
+      const nextLayers = canonicalizeLayerTreeOrder(draftLayers);
+      const afterSnapshot: LayerStructureSnapshot = {
+        layers: nextLayers.map((l) => ({...l})),
+        activeLayerId: newLayer.id,
+      };
+
+      engineRef.current?.recordLayerStructureChange(
+        beforeSnapshot,
+        afterSnapshot
+      );
+      engineRef.current?.syncLayerMetadata(nextLayers);
+      engineRef.current?.invalidateCompositeCache();
+
+      const updated: BoardRecord = {
+        ...board,
+        layers: nextLayers,
+        updatedAt: Date.now(),
+      };
+      activeBoardRef.current = updated;
+      setActiveBoard(updated);
+      scheduleBoardSave(updated, true);
+
+      activeLayerIdRef.current = newLayer.id;
+      setActiveLayerId(newLayer.id);
+      pasteTargetLayerIdRef.current = newLayer.id;
+      setPasteTargetLayerId(newLayer.id);
+      setSelectionCustomLayerIds((prev) =>
+        prev.includes(newLayer.id) ? prev : [...prev, newLayer.id]
+      );
+      if (activeBookRef.current && engineRef.current) {
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: activeBookRef.current.pageWidth,
+            pageHeight: activeBookRef.current.pageHeight,
+            layerCount: nextLayers.length,
+            activeTileCount: engineRef.current.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
+      }
+      requestRender();
+      return newLayer;
+    },
+    [
+      effectiveMaxLayers,
+      isTouchDevice,
+      requestRender,
+      scheduleBoardSave,
+      showToast,
+    ]
+  );
+
+  const handleDuplicateLayer = useCallback(
+    (idOrIds?: LayerId | readonly LayerId[]) => {
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return;
+
+      let rawTargetIds: LayerId[];
+      if (Array.isArray(idOrIds)) {
+        rawTargetIds = [...idOrIds];
+      } else if (typeof idOrIds === 'string') {
+        const curSel = selectedLayerIdsRef.current;
+        rawTargetIds =
+          curSel.length > 1 && curSel.includes(idOrIds) ? [...curSel] : [idOrIds];
+      } else {
+        const curSel = selectedLayerIdsRef.current;
+        rawTargetIds =
+          curSel.length > 1 ? [...curSel] : [activeLayerIdRef.current];
+      }
+
+      const rootIds = deduplicateSelectedLayerRoots(rawTargetIds, board.layers);
+      if (rootIds.length === 0) return;
+
+      const rootEntries: Array<{
+        root: LayerConfig;
+        start: number;
+        end: number;
+        sourceBlock: LayerConfig[];
+      }> = [];
+      let totalCloneCount = 0;
+      for (const rid of rootIds) {
+        const idx = board.layers.findIndex((l) => l.id === rid);
+        if (idx < 0) continue;
+        const {start, end} = collectLayerSubtreeRange(idx, board.layers);
+        const sourceBlock = board.layers.slice(start, end);
+        totalCloneCount += sourceBlock.length;
+        rootEntries.push({root: board.layers[idx], start, end, sourceBlock});
+      }
+      if (rootEntries.length === 0) return;
+
+      if (board.layers.length + totalCloneCount > effectiveMaxLayers) {
+        showToast(
+          `レイヤー・フォルダの上限（${effectiveMaxLayers}個）を超えるため複製できません`
+        );
+        return;
+      }
+
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+
+      const beforeSnapshot: LayerStructureSnapshot = {
+        layers: board.layers.map((l) => ({...l})),
+        activeLayerId: activeLayerIdRef.current,
+      };
+
+      const workingLayers: LayerConfig[] = [...board.layers];
+      const rasterClonePairs: Array<{sourceId: LayerId; cloneId: LayerId}> = [];
+      const clonedRootIds: LayerId[] = [];
+      const insertions = new Map<number, LayerConfig[]>();
+
+      for (const {root, end, sourceBlock} of rootEntries) {
+        const idMap = new Map<LayerId, LayerId>();
+        const clonedStubs: LayerConfig[] = [];
+
+        for (const src of sourceBlock) {
+          const fresh = src.isFolder
+            ? createNextFolder(workingLayers, '')
+            : createNextLayer(workingLayers, '');
+          workingLayers.push(fresh);
+          idMap.set(src.id, fresh.id);
+
+          const isRootTarget = src.id === root.id;
+          const copySuffix = ' のコピー';
+          const baseName = src.name;
+          const cloneName = isRootTarget
+            ? baseName.length + copySuffix.length <= 24
+              ? `${baseName}${copySuffix}`
+              : `${baseName.slice(0, Math.max(1, 24 - copySuffix.length))}${copySuffix}`
+            : baseName;
+
+          clonedStubs.push({
+            ...src,
+            id: fresh.id,
+            index: fresh.index,
+            name: cloneName,
+          });
+        }
+
+        const clonedBlock: LayerConfig[] = clonedStubs.map((cloned, i) => {
+          const src = sourceBlock[i];
+          const isRootTarget = src.id === root.id;
+          const nextParentId = isRootTarget
+            ? (src.parentFolderId ?? '')
+            : (idMap.get(src.parentFolderId ?? '') ?? (src.parentFolderId ?? ''));
+          if (!src.isFolder) {
+            rasterClonePairs.push({sourceId: src.id, cloneId: cloned.id});
+          }
+          return {
+            ...cloned,
+            parentFolderId: nextParentId,
+          };
+        });
+
+        const clonedRootId = idMap.get(root.id)!;
+        clonedRootIds.push(clonedRootId);
+        const existingAtEnd = insertions.get(end) ?? [];
+        insertions.set(end, [...existingAtEnd, ...clonedBlock]);
+      }
+
+      // Splice cloned blocks directly above their source items (preserving relative order)
+      const draftLayers: LayerConfig[] = [];
+      for (let i = 0; i <= board.layers.length; i++) {
+        const ins = insertions.get(i);
+        if (ins) {
+          draftLayers.push(...ins);
+        }
+        if (i < board.layers.length) {
+          draftLayers.push(board.layers[i]);
+        }
+      }
+
+      const nextLayers = canonicalizeLayerTreeOrder(draftLayers);
+      const topClonedRootId = clonedRootIds[clonedRootIds.length - 1];
+      const topSourceRoot = rootEntries[rootEntries.length - 1].root;
+
+      const afterSnapshot: LayerStructureSnapshot = {
+        layers: nextLayers.map((l) => ({...l})),
+        activeLayerId: topClonedRootId,
+      };
+
+      engine.duplicateLayersWithHistory(
+        rasterClonePairs,
+        beforeSnapshot,
+        afterSnapshot
+      );
+      engine.syncLayerMetadata(nextLayers);
+      engine.invalidateCompositeCache();
+
+      const updated: BoardRecord = {
+        ...board,
+        layers: nextLayers,
+        updatedAt: Date.now(),
+      };
+      activeBoardRef.current = updated;
+      setActiveBoard(updated);
+      scheduleBoardSave(updated, true);
+
+      activeLayerIdRef.current = topClonedRootId;
+      setActiveLayerId(topClonedRootId);
+      selectedLayerIdsRef.current = clonedRootIds;
+      setSelectedLayerIds(clonedRootIds);
+      selectionAnchorLayerIdRef.current = topClonedRootId;
+
+      if (
+        rootEntries.length === 1 &&
+        !topSourceRoot.isFolder &&
+        !pasteTargetManuallySetRef.current
+      ) {
+        pasteTargetLayerIdRef.current = topClonedRootId;
+        setPasteTargetLayerId(topClonedRootId);
+      }
+
+      if (activeBookRef.current) {
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: activeBookRef.current.pageWidth,
+            pageHeight: activeBookRef.current.pageHeight,
+            layerCount: nextLayers.length,
+            activeTileCount: engine.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
+      }
+      requestRender();
+      showToast(
+        rootEntries.length > 1
+          ? `${rootEntries.length}件を一括複製しました（計${totalCloneCount}件）`
+          : topSourceRoot.isFolder
+            ? totalCloneCount > 1
+              ? `フォルダ「${topSourceRoot.name}」を中身ごと複製しました（計${totalCloneCount}件）`
+              : `フォルダ「${topSourceRoot.name}」を複製しました`
+            : `${topSourceRoot.name} を複製しました`
+      );
+    },
+    [
+      commitActiveTransform,
+      effectiveMaxLayers,
+      isTouchDevice,
+      requestRender,
+      scheduleBoardSave,
+      showToast,
+    ]
+  );
+
+  const handleGetLayerThumbnail = useCallback((id: LayerId): string | null => {
+    return engineRef.current?.renderLayerThumbnailDataUrl(id, 64, 48) ?? null;
+  }, []);
+
+  const handleCancelLayerAdjustment = useCallback(() => {
+    if (!layerAdjustmentStateRef.current) return;
+    engineRef.current?.cancelLayerAdjustmentSession();
+    layerAdjustmentStateRef.current = null;
+    setLayerAdjustmentState(null);
+    requestRender();
+  }, [requestRender]);
+
+  const handleApplyLayerAdjustment = useCallback(() => {
+    const current = layerAdjustmentStateRef.current;
+    if (!current) return;
+    const committed = engineRef.current?.commitLayerAdjustmentSession() ?? false;
+    layerAdjustmentStateRef.current = null;
+    setLayerAdjustmentState(null);
+    if (committed) {
+      setLayerThumbVersion((v) => v + 1);
+      requestRender();
+      showToast(
+        current.kind === 'color'
+          ? current.targetLayerIds.length > 1
+            ? `${current.targetLayerIds.length}層に色調補正を一括適用しました`
+            : '色調補正を適用しました'
+          : current.targetLayerIds.length > 1
+            ? `${current.targetLayerIds.length}層に仕上げフィルタを一括適用しました`
+            : '仕上げフィルタを適用しました'
+      );
+    }
+  }, [requestRender, showToast]);
+
+  const handleUpdateLayerAdjustmentPreview = useCallback(
+    (spec: LayerAdjustmentSpec) => {
+      if (!layerAdjustmentStateRef.current) return;
+      engineRef.current?.updateLayerAdjustmentPreview(spec);
+      requestRender();
+    },
+    [requestRender]
+  );
+
+  const handleToggleLayerAdjustmentCompare = useCallback(
+    (compareOriginal: boolean) => {
+      if (!layerAdjustmentStateRef.current) return;
+      engineRef.current?.setLayerAdjustmentCompareOriginal(compareOriginal);
+      requestRender();
+    },
+    [requestRender]
+  );
+
+  const handleOpenLayerAdjustment = useCallback(
+    (kind: 'color' | 'filter') => {
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return;
+
+      const curSelected = selectedLayerIdsRef.current.filter((sid) =>
+        board.layers.some((l) => l.id === sid)
+      );
+      const effectiveSelection =
+        curSelected.length > 0 ? curSelected : [activeLayerIdRef.current];
+      const editableRasterIds = collectEditableRasterLayerIdsFromSelection(
+        effectiveSelection,
+        board.layers
+      );
+
+      if (editableRasterIds.length === 0) {
+        const active = board.layers.find(
+          (l) => l.id === activeLayerIdRef.current
+        );
+        if (active && !active.isFolder) {
+          if (!isLayerEffectivelyVisible(active, board.layers)) {
+            showToast(`${active.name} は非表示です（表示ONで補正できます）`);
+            return;
+          }
+          if (isLayerEffectivelyLocked(active, board.layers)) {
+            showToast(`${active.name} はロック中です（解除後に補正できます）`);
+            return;
+          }
+        }
+        showToast(
+          '補正可能な表示中・未ロックのレイヤーが選択されていません'
+        );
+        return;
+      }
+
+      if (transformSessionRef.current) {
+        commitActiveTransform();
+      }
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
+
+      const res = engine.beginLayerAdjustmentSession(editableRasterIds);
+      if (!res.ok) {
+        showToast(res.reason ?? '選択対象に描画内容がありません');
+        return;
+      }
+
+      const active = board.layers.find(
+        (l) => l.id === activeLayerIdRef.current
+      );
+      let label: string;
+      if (editableRasterIds.length === 1) {
+        const only = board.layers.find((l) => l.id === editableRasterIds[0]);
+        label = only?.name ?? active?.name ?? 'レイヤー';
+      } else if (effectiveSelection.length === 1 && active?.isFolder) {
+        label = `${active.name}（${res.affectedLayerCount}層）`;
+      } else {
+        label = `選択 ${res.affectedLayerCount}層`;
+      }
+
+      const nextState = {
+        kind,
+        targetLayerIds: editableRasterIds,
+        boardId: board.id,
+        layerName: label,
+        histogram: res.histogram,
+        rawHistogramBins: res.rawHistogramBins,
+        hasSelection: res.hasSelection,
+      };
+      layerAdjustmentStateRef.current = nextState;
+      setLayerAdjustmentState(nextState);
+      setActivePopover(null);
+      requestRender();
+    },
+    [
+      commitActiveGradientDraft,
+      commitActiveTransform,
+      requestRender,
+      showToast,
+    ]
+  );
+
+  // Auto-cancel live layer adjustment if page/board switches or target layers disappear
+  useEffect(() => {
+    const adj = layerAdjustmentStateRef.current;
+    if (!adj) return;
+    const validIds = new Set((activeBoard?.layers ?? []).map((l) => l.id));
+    const missingTarget = adj.targetLayerIds.some((id) => !validIds.has(id));
+    if (adj.boardId !== (activeBoard?.id ?? '') || missingTarget) {
+      engineRef.current?.cancelLayerAdjustmentSession();
+      layerAdjustmentStateRef.current = null;
+      setLayerAdjustmentState(null);
+      requestRender();
+    }
+  }, [activeBoard?.id, activeBoard?.layers, requestRender]);
+  // keep next handler cleanly separated
+
   const handleDeleteLayer = useCallback(
-    (id: LayerId) => {
+    (id: LayerId, mode: 'delete-subtree' | 'ungroup' = 'delete-subtree') => {
       const board = activeBoardRef.current;
       if (!board) return;
       if (board.layers.length <= MIN_LAYERS) {
         showToast('最低1枚のレイヤーが必要です');
         return;
       }
+      const isBatchDelete =
+        mode === 'delete-subtree' &&
+        selectedLayerIdsRef.current.length > 1 &&
+        selectedLayerIdsRef.current.includes(id);
+
+      if (isBatchDelete) {
+        const selectedRoots = deduplicateSelectedLayerRoots(
+          selectedLayerIdsRef.current,
+          board.layers
+        );
+        const removedIdSet = collectSelectedSubtreeIds(
+          selectedRoots,
+          board.layers
+        );
+        const removedLayers = board.layers.filter((l) =>
+          removedIdSet.has(l.id)
+        );
+        if (removedLayers.length === 0) return;
+        if (
+          removedLayers.some((l) => isLayerEffectivelyLocked(l, board.layers))
+        ) {
+          showToast(
+            '選択中にロック中のレイヤーまたはフォルダが含まれているため削除できません'
+          );
+          return;
+        }
+        const remaining = board.layers.filter((l) => !removedIdSet.has(l.id));
+        if (remaining.length < MIN_LAYERS) {
+          showToast('最低1枚のレイヤーが必要です');
+          return;
+        }
+
+        clearImageQueue();
+        if (transformSessionRef.current) {
+          cancelActiveTransform();
+        }
+        clearActiveSelection();
+
+        const beforeBatchSnapshot: LayerStructureSnapshot = {
+          layers: board.layers.map((l) => ({...l})),
+          activeLayerId: activeLayerIdRef.current,
+        };
+        const firstRemovedIdx = board.layers.findIndex((l) =>
+          removedIdSet.has(l.id)
+        );
+        const nextLayers = canonicalizeLayerTreeOrder(remaining);
+        const fallbackLayer =
+          nextLayers[
+            Math.min(Math.max(0, firstRemovedIdx), nextLayers.length - 1)
+          ] ?? nextLayers[0];
+        const nextActiveLayerId = removedIdSet.has(activeLayerIdRef.current)
+          ? fallbackLayer.id
+          : activeLayerIdRef.current;
+        const afterBatchSnapshot: LayerStructureSnapshot = {
+          layers: nextLayers.map((l) => ({...l})),
+          activeLayerId: nextActiveLayerId,
+        };
+
+        engineRef.current?.deleteLayersWithHistory(
+          Array.from(removedIdSet),
+          beforeBatchSnapshot,
+          afterBatchSnapshot
+        );
+        engineRef.current?.syncLayerMetadata(nextLayers);
+        engineRef.current?.invalidateCompositeCache();
+
+        const updated: BoardRecord = {
+          ...board,
+          layers: nextLayers,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        setActiveBoard(updated);
+        scheduleBoardSave(updated, true);
+
+        activeLayerIdRef.current = nextActiveLayerId;
+        setActiveLayerId(nextActiveLayerId);
+        selectedLayerIdsRef.current = [nextActiveLayerId];
+        setSelectedLayerIds([nextActiveLayerId]);
+        selectionAnchorLayerIdRef.current = nextActiveLayerId;
+
+        if (removedIdSet.has(pasteTargetLayerIdRef.current) && fallbackLayer) {
+          pasteTargetManuallySetRef.current = false;
+          const nextPaste =
+            (isLayerEditable(fallbackLayer, nextLayers)
+              ? fallbackLayer
+              : nextLayers.find((l) => isLayerEditable(l, nextLayers))) ??
+            fallbackLayer;
+          pasteTargetLayerIdRef.current = nextPaste.id;
+          setPasteTargetLayerId(nextPaste.id);
+        }
+
+        setSelectionCustomLayerIds((prev) => {
+          const filtered = prev.filter((layerId) => !removedIdSet.has(layerId));
+          return filtered.length > 0
+            ? filtered
+            : fallbackLayer
+              ? [fallbackLayer.id]
+              : [];
+        });
+
+        if (activeBookRef.current && engineRef.current) {
+          setMemoryAdvisory(
+            computeSketchbookMemoryAdvisory({
+              pageWidth: activeBookRef.current.pageWidth,
+              pageHeight: activeBookRef.current.pageHeight,
+              layerCount: nextLayers.length,
+              activeTileCount: engineRef.current.getTotalActiveTileCount(),
+              isTouchDevice,
+            })
+          );
+        }
+
+        requestRender();
+        showToast(
+          `選択した${selectedRoots.length}項目（計${removedLayers.length}件）を削除しました`
+        );
+        return;
+      }
+
       const targetIdx = board.layers.findIndex((l) => l.id === id);
       if (targetIdx < 0) return;
       const target = board.layers[targetIdx];
-      if (target.locked) {
+      if (isLayerEffectivelyLocked(target, board.layers)) {
         showToast(`${target.name} はロック中です（解除後に削除できます）`);
+        return;
+      }
+
+      const beforeSnapshot: LayerStructureSnapshot = {
+        layers: board.layers.map((l) => ({...l})),
+        activeLayerId: activeLayerIdRef.current,
+      };
+
+      if (target.isFolder && mode === 'ungroup') {
+        const parentPid = target.parentFolderId ?? '';
+        const ungrouped = board.layers
+          .filter((l) => l.id !== target.id)
+          .map((l) =>
+            (l.parentFolderId ?? '') === target.id
+              ? {...l, parentFolderId: parentPid}
+              : l
+          );
+        if (ungrouped.length < MIN_LAYERS) {
+          showToast('最低1枚のレイヤーが必要です');
+          return;
+        }
+        clearImageQueue();
+        if (transformSessionRef.current) {
+          cancelActiveTransform();
+        }
+        clearActiveSelection();
+
+        const nextLayers = canonicalizeLayerTreeOrder(ungrouped);
+        const fallbackLayer =
+          nextLayers[Math.min(targetIdx, nextLayers.length - 1)] ??
+          nextLayers[0];
+        const nextActiveLayerId =
+          activeLayerIdRef.current === id && fallbackLayer
+            ? fallbackLayer.id
+            : activeLayerIdRef.current;
+        const afterSnapshot: LayerStructureSnapshot = {
+          layers: nextLayers.map((l) => ({...l})),
+          activeLayerId: nextActiveLayerId,
+        };
+        engineRef.current?.recordLayerStructureChange(
+          beforeSnapshot,
+          afterSnapshot
+        );
+        engineRef.current?.syncLayerMetadata(nextLayers);
+        engineRef.current?.invalidateCompositeCache();
+
+        const updated: BoardRecord = {
+          ...board,
+          layers: nextLayers,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        setActiveBoard(updated);
+        scheduleBoardSave(updated, true);
+
+        if (activeLayerIdRef.current !== nextActiveLayerId) {
+          activeLayerIdRef.current = nextActiveLayerId;
+          setActiveLayerId(nextActiveLayerId);
+        }
+        if (activeBookRef.current && engineRef.current) {
+          setMemoryAdvisory(
+            computeSketchbookMemoryAdvisory({
+              pageWidth: activeBookRef.current.pageWidth,
+              pageHeight: activeBookRef.current.pageHeight,
+              layerCount: nextLayers.length,
+              activeTileCount: engineRef.current.getTotalActiveTileCount(),
+              isTouchDevice,
+            })
+          );
+        }
+        requestRender();
+        showToast(`${target.name} を解除しました（子レイヤーは残っています）`);
+        return;
+      }
+
+      const {start, end} = collectLayerSubtreeRange(targetIdx, board.layers);
+      const removedSlice = board.layers.slice(start, end);
+      if (
+        target.isFolder &&
+        removedSlice.some((l) => l.id !== target.id && l.locked)
+      ) {
+        showToast(
+          'フォルダ内にロック中のレイヤーが含まれているため削除できません'
+        );
+        return;
+      }
+      const removedIds = removedSlice.map((l) => l.id);
+      const removedIdSet = new Set(removedIds);
+      const remaining = board.layers.filter((l) => !removedIdSet.has(l.id));
+      if (remaining.length < MIN_LAYERS) {
+        showToast('最低1枚のレイヤーが必要です');
         return;
       }
 
@@ -2651,28 +4158,24 @@ export default function App() {
       }
       clearActiveSelection();
 
-      const beforeSnapshot: LayerStructureSnapshot = {
-        layers: board.layers.map((l) => ({...l})),
-        activeLayerId: activeLayerIdRef.current,
-      };
-      const remaining = board.layers.filter((l) => l.id !== id);
-      const nextLayers = reindexLayers(remaining);
+      const nextLayers = canonicalizeLayerTreeOrder(remaining);
       const fallbackLayer =
-        nextLayers[Math.min(targetIdx, nextLayers.length - 1)] ?? nextLayers[0];
-      const nextActiveLayerId =
-        activeLayerIdRef.current === id && fallbackLayer
-          ? fallbackLayer.id
-          : activeLayerIdRef.current;
+        nextLayers[Math.min(start, nextLayers.length - 1)] ?? nextLayers[0];
+      const nextActiveLayerId = removedIdSet.has(activeLayerIdRef.current)
+        ? fallbackLayer.id
+        : activeLayerIdRef.current;
       const afterSnapshot: LayerStructureSnapshot = {
         layers: nextLayers.map((l) => ({...l})),
         activeLayerId: nextActiveLayerId,
       };
 
-      engineRef.current?.deleteLayerWithHistory(
-        id,
+      engineRef.current?.deleteLayersWithHistory(
+        removedIds,
         beforeSnapshot,
         afterSnapshot
       );
+      engineRef.current?.syncLayerMetadata(nextLayers);
+      engineRef.current?.invalidateCompositeCache();
 
       const updated: BoardRecord = {
         ...board,
@@ -2688,18 +4191,19 @@ export default function App() {
         setActiveLayerId(nextActiveLayerId);
       }
 
-      if (pasteTargetLayerIdRef.current === id && fallbackLayer) {
+      if (removedIdSet.has(pasteTargetLayerIdRef.current) && fallbackLayer) {
         pasteTargetManuallySetRef.current = false;
         const nextPaste =
-          (isLayerEditable(fallbackLayer)
+          (isLayerEditable(fallbackLayer, nextLayers)
             ? fallbackLayer
-            : nextLayers.find((l) => isLayerEditable(l))) ?? fallbackLayer;
+            : nextLayers.find((l) => isLayerEditable(l, nextLayers))) ??
+          fallbackLayer;
         pasteTargetLayerIdRef.current = nextPaste.id;
         setPasteTargetLayerId(nextPaste.id);
       }
 
       setSelectionCustomLayerIds((prev) => {
-        const filtered = prev.filter((layerId) => layerId !== id);
+        const filtered = prev.filter((layerId) => !removedIdSet.has(layerId));
         return filtered.length > 0
           ? filtered
           : fallbackLayer
@@ -2720,7 +4224,11 @@ export default function App() {
       }
 
       requestRender();
-      showToast(`${target.name} を削除しました`);
+      showToast(
+        target.isFolder && removedIds.length > 1
+          ? `${target.name}（計${removedIds.length}件）を削除しました`
+          : `${target.name} を削除しました`
+      );
     },
     [
       cancelActiveTransform,
@@ -2738,11 +4246,259 @@ export default function App() {
       const board = activeBoardRef.current;
       const engine = engineRef.current;
       if (!board || !engine) return;
+      const isBatchMerge =
+        selectedLayerIdsRef.current.length > 1 &&
+        selectedLayerIdsRef.current.includes(id);
+
+      if (isBatchMerge) {
+        const selectedRoots = deduplicateSelectedLayerRoots(
+          selectedLayerIdsRef.current,
+          board.layers
+        );
+        const includedSet = collectSelectedSubtreeIds(
+          selectedRoots,
+          board.layers
+        );
+        const includedLayers = board.layers.filter((l) =>
+          includedSet.has(l.id)
+        );
+        if (includedLayers.length < 2) return;
+        if (
+          includedLayers.some((l) => isLayerEffectivelyLocked(l, board.layers))
+        ) {
+          showToast(
+            '選択中にロック中のレイヤーまたはフォルダがあるため結合できません'
+          );
+          return;
+        }
+
+        clearImageQueue();
+        if (transformSessionRef.current) {
+          commitActiveTransform(true);
+        }
+        clearActiveSelection();
+
+        const beforeSnapshot: LayerStructureSnapshot = {
+          layers: board.layers.map((l) => ({...l})),
+          activeLayerId: activeLayerIdRef.current,
+        };
+        const topSelectedRootId = selectedRoots[selectedRoots.length - 1];
+        const topRootIdx = board.layers.findIndex(
+          (l) => l.id === topSelectedRootId
+        );
+        const topRoot =
+          topRootIdx >= 0
+            ? board.layers[topRootIdx]
+            : includedLayers[includedLayers.length - 1];
+        const mergedParentId = topRoot?.parentFolderId ?? '';
+        const mergedBase = createNextLayer(board.layers, mergedParentId);
+        const mergedLayer: LayerConfig = {
+          ...mergedBase,
+          name: `${topRoot?.name || 'レイヤー'} 結合`,
+          visible: true,
+          locked: false,
+          opacity: 1,
+          blendMode: 'normal',
+          clipToBelow: false,
+          alphaLock: false,
+          isFolder: false,
+          parentFolderId: mergedParentId,
+          folderExpanded: true,
+          colorTag: topRoot?.colorTag ?? '',
+        };
+
+        const rawNext: LayerConfig[] = [];
+        let inserted = false;
+        for (let i = 0; i < board.layers.length; i++) {
+          const layer = board.layers[i];
+          if (i === topRootIdx) {
+            rawNext.push(mergedLayer);
+            inserted = true;
+          }
+          if (!includedSet.has(layer.id)) {
+            rawNext.push(layer);
+          }
+        }
+        if (!inserted) {
+          rawNext.push(mergedLayer);
+        }
+        const nextLayers = canonicalizeLayerTreeOrder(rawNext);
+        const afterSnapshot: LayerStructureSnapshot = {
+          layers: nextLayers.map((l) => ({...l})),
+          activeLayerId: mergedLayer.id,
+        };
+
+        engine.mergeSelectedLayersWithHistory(
+          includedSet,
+          board.layers,
+          mergedLayer.id,
+          beforeSnapshot,
+          afterSnapshot
+        );
+        engine.syncLayerMetadata(nextLayers);
+        engine.invalidateCompositeCache();
+
+        const updated: BoardRecord = {
+          ...board,
+          layers: nextLayers,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        setActiveBoard(updated);
+        activeLayerIdRef.current = mergedLayer.id;
+        setActiveLayerId(mergedLayer.id);
+        selectedLayerIdsRef.current = [mergedLayer.id];
+        setSelectedLayerIds([mergedLayer.id]);
+        selectionAnchorLayerIdRef.current = mergedLayer.id;
+        if (includedSet.has(pasteTargetLayerIdRef.current)) {
+          pasteTargetLayerIdRef.current = mergedLayer.id;
+          setPasteTargetLayerId(mergedLayer.id);
+        }
+        setSelectionCustomLayerIds((prev) => {
+          const filtered = prev.filter((lid) => !includedSet.has(lid));
+          return filtered.includes(mergedLayer.id)
+            ? filtered
+            : [...filtered, mergedLayer.id];
+        });
+        scheduleBoardSave(updated, true);
+
+        if (activeBookRef.current) {
+          setMemoryAdvisory(
+            computeSketchbookMemoryAdvisory({
+              pageWidth: activeBookRef.current.pageWidth,
+              pageHeight: activeBookRef.current.pageHeight,
+              layerCount: nextLayers.length,
+              activeTileCount: engine.getTotalActiveTileCount(),
+              isTouchDevice,
+            })
+          );
+        }
+        requestRender();
+        showToast(
+          `選択した${selectedRoots.length}項目を1枚のレイヤーに結合しました`
+        );
+        return;
+      }
+
       const idx = board.layers.findIndex((l) => l.id === id);
+      if (idx < 0) return;
+      const target = board.layers[idx];
+
+      // Folder merge: rasterize the entire folder subtree into 1 normal layer
+      if (target.isFolder) {
+        if (isLayerEffectivelyLocked(target, board.layers)) {
+          showToast('ロック中のフォルダは結合できません');
+          return;
+        }
+        const {start, end} = collectLayerSubtreeRange(idx, board.layers);
+        const subtree = board.layers.slice(start, end);
+        if (subtree.some((l) => l.id !== target.id && l.locked)) {
+          showToast('フォルダ内にロック中のレイヤーがあるため結合できません');
+          return;
+        }
+
+        clearImageQueue();
+        if (transformSessionRef.current) {
+          commitActiveTransform(true);
+        }
+        clearActiveSelection();
+
+        const beforeSnapshot: LayerStructureSnapshot = {
+          layers: board.layers.map((l) => ({...l})),
+          activeLayerId: activeLayerIdRef.current,
+        };
+        const mergedBase = createNextLayer(
+          board.layers,
+          target.parentFolderId ?? ''
+        );
+        const mergedLayer: LayerConfig = {
+          ...mergedBase,
+          name: target.name,
+          visible: target.visible,
+          locked: target.locked,
+          opacity: target.opacity,
+          blendMode: target.blendMode ?? 'normal',
+          clipToBelow: Boolean(target.clipToBelow),
+          alphaLock: false,
+          isFolder: false,
+          parentFolderId: target.parentFolderId ?? '',
+          folderExpanded: true,
+          colorTag: target.colorTag ?? '',
+        };
+        const removedSet = new Set(subtree.map((l) => l.id));
+        const nextLayers = canonicalizeLayerTreeOrder([
+          ...board.layers.slice(0, start),
+          mergedLayer,
+          ...board.layers.slice(end),
+        ]);
+        const afterSnapshot: LayerStructureSnapshot = {
+          layers: nextLayers.map((l) => ({...l})),
+          activeLayerId: mergedLayer.id,
+        };
+
+        engine.mergeFolderWithHistory(
+          target.id,
+          board.layers,
+          mergedLayer.id,
+          beforeSnapshot,
+          afterSnapshot
+        );
+        engine.syncLayerMetadata(nextLayers);
+        engine.invalidateCompositeCache();
+
+        const updated: BoardRecord = {
+          ...board,
+          layers: nextLayers,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        setActiveBoard(updated);
+        activeLayerIdRef.current = mergedLayer.id;
+        setActiveLayerId(mergedLayer.id);
+        if (removedSet.has(pasteTargetLayerIdRef.current)) {
+          pasteTargetLayerIdRef.current = mergedLayer.id;
+          setPasteTargetLayerId(mergedLayer.id);
+        }
+        setSelectionCustomLayerIds((prev) => {
+          const filtered = prev.filter((lid) => !removedSet.has(lid));
+          return filtered.includes(mergedLayer.id)
+            ? filtered
+            : [...filtered, mergedLayer.id];
+        });
+        scheduleBoardSave(updated, true);
+
+        if (activeBookRef.current) {
+          setMemoryAdvisory(
+            computeSketchbookMemoryAdvisory({
+              pageWidth: activeBookRef.current.pageWidth,
+              pageHeight: activeBookRef.current.pageHeight,
+              layerCount: nextLayers.length,
+              activeTileCount: engine.getTotalActiveTileCount(),
+              isTouchDevice,
+            })
+          );
+        }
+        requestRender();
+        showToast(`${target.name} を1枚のレイヤーに結合しました`);
+        return;
+      }
+
+      // Normal layer merge down into direct lower raster sibling in the same folder
       if (idx <= 0) return;
-      const upper = board.layers[idx];
+      const upper = target;
       const lower = board.layers[idx - 1];
-      if (upper.locked || lower.locked) {
+      if (
+        !lower ||
+        lower.isFolder ||
+        (lower.parentFolderId ?? '') !== (upper.parentFolderId ?? '')
+      ) {
+        showToast('同じ階層の下に結合可能なレイヤーがありません');
+        return;
+      }
+      if (
+        isLayerEffectivelyLocked(upper, board.layers) ||
+        isLayerEffectivelyLocked(lower, board.layers)
+      ) {
         showToast('ロック中のレイヤーは結合できません');
         return;
       }
@@ -2757,7 +4513,7 @@ export default function App() {
         layers: board.layers.map((l) => ({...l})),
         activeLayerId: activeLayerIdRef.current,
       };
-      const nextLayers = reindexLayers(
+      const nextLayers = canonicalizeLayerTreeOrder(
         board.layers.filter((l) => l.id !== upper.id)
       );
       const afterSnapshot: LayerStructureSnapshot = {
@@ -2770,8 +4526,14 @@ export default function App() {
         lower.id,
         upper.visible ? upper.opacity : 0,
         beforeSnapshot,
-        afterSnapshot
+        afterSnapshot,
+        {
+          upperBlendMode: upper.blendMode,
+          upperClipToBelow: upper.clipToBelow,
+        }
       );
+      engine.syncLayerMetadata(nextLayers);
+      engine.invalidateCompositeCache();
 
       const updated: BoardRecord = {
         ...board,
@@ -2887,6 +4649,7 @@ export default function App() {
         updatedAt: Date.now(),
       };
       await adapter.deletePage(book.id, curPage.id);
+      void clearTimelapseFrames(curPage.id);
       await adapter.saveBook(trimmedBook);
       if (dirtyBookDefaultsIdRef.current === trimmedBook.id) {
         dirtyBookDefaultsIdRef.current = null;
@@ -3033,6 +4796,7 @@ export default function App() {
         updatedAt: Date.now(),
       };
       await adapter.deletePage(book.id, targetPageId);
+      void clearTimelapseFrames(targetPageId);
       await adapter.saveBook(nextBook);
 
       if (activePageRef.current?.id === targetPageId) {
@@ -3112,6 +4876,9 @@ export default function App() {
       sizePreset: SketchbookSizePresetId;
       dpi?: number;
       resolutionScale?: number;
+      bindingDirection?: MangaBindingDirection;
+      defaultSpread?: boolean;
+      defaultTombo?: MangaTomboSettings;
     }) => {
       const adapter = storageAdapterRef.current;
       if (!adapter) return;
@@ -3158,6 +4925,9 @@ export default function App() {
       newSizePreset: SketchbookSizePresetId;
       mode: SketchbookResizeMode;
       anchor: ResizeAnchor;
+      bindingDirection?: MangaBindingDirection;
+      defaultSpread?: boolean;
+      defaultTombo?: MangaTomboSettings;
     }) => {
       const adapter = storageAdapterRef.current;
       if (!adapter || isResizingBook) return;
@@ -3186,6 +4956,9 @@ export default function App() {
           newSizePreset: params.newSizePreset,
           mode: params.mode,
           anchor: params.anchor,
+          bindingDirection: params.bindingDirection,
+          defaultSpread: params.defaultSpread,
+          defaultTombo: params.defaultTombo,
           onProgress: ({label}) => setResizeProgressLabel(label),
         });
 
@@ -3209,6 +4982,8 @@ export default function App() {
               curPageId,
               {skipFlushPrevious: true}
             );
+          } else {
+            requestRender();
           }
         }
 
@@ -3217,7 +4992,7 @@ export default function App() {
         showToast(
           result.dimensionsChanged
             ? `「${result.updatedBook.title}」を ${result.updatedBook.pageWidth}×${result.updatedBook.pageHeight} (${resolveBookDpi(result.updatedBook)}dpi) へ変更しました`
-            : `「${result.updatedBook.title}」の解像度を ${resolveBookDpi(result.updatedBook)}dpi に更新しました`
+            : `「${result.updatedBook.title}」の設定・解像度を ${resolveBookDpi(result.updatedBook)}dpi に更新しました`
         );
       } catch (err) {
         const msg =
@@ -3230,7 +5005,13 @@ export default function App() {
         setResizeProgressLabel(null);
       }
     },
-    [isResizingBook, openSketchbookPage, persistBoardMetadata, showToast]
+    [
+      isResizingBook,
+      openSketchbookPage,
+      persistBoardMetadata,
+      requestRender,
+      showToast,
+    ]
   );
 
   const handleRenameSketchbook = useCallback(
@@ -3260,7 +5041,11 @@ export default function App() {
     async (bookId: string) => {
       const adapter = storageAdapterRef.current;
       if (!adapter) return;
+      const deletingBook = sketchbooksRef.current.find((b) => b.id === bookId);
       await adapter.deleteBook(bookId);
+      if (deletingBook?.pageIds.length) {
+        void clearTimelapseFramesForPages(deletingBook.pageIds);
+      }
       const remaining = sketchbooksRef.current.filter((b) => b.id !== bookId);
       if (remaining.length === 0) {
         const liveVw = Math.max(
@@ -3400,6 +5185,9 @@ export default function App() {
           if (activeBoardRef.current) {
             persistBoardMetadata(activeBoardRef.current, true);
           }
+          if (activePageRef.current) {
+            await adapter.savePage(activePageRef.current);
+          }
         }
         const {blob, fileName, pageCount} = await exportSketchbookArchive(
           adapter,
@@ -3475,6 +5263,1046 @@ export default function App() {
     [openSketchbookPage, showToast]
   );
 
+  const handleOpenPsdExportModal = useCallback(async () => {
+    const adapter = storageAdapterRef.current;
+    const book = activeBookRef.current;
+    const curPage = activePageRef.current;
+    if (!book) return;
+
+    let spreadCount = 0;
+    let anyTombo = false;
+    for (const pid of book.pageIds) {
+      const page =
+        pid === curPage?.id
+          ? curPage
+          : adapter
+            ? await adapter.loadPage(book.id, pid)
+            : null;
+      if (page?.isSpread) spreadCount += 1;
+      if (resolvePageTombo(book, page).enabled) anyTombo = true;
+    }
+    setPsdModalMeta({
+      spreadPageCount: spreadCount,
+      anyTomboEnabled: anyTombo,
+    });
+    setShowBoardDrawer(false);
+    setShowPsdExportModal(true);
+  }, []);
+
+  const handleExportPsdModal = useCallback(
+    async (options: PsdExportModalOptions) => {
+      const adapter = storageAdapterRef.current;
+      const engine = engineRef.current;
+      const book = activeBookRef.current;
+      const board = activeBoardRef.current;
+      const activePg = activePageRef.current;
+      if (!adapter || !engine || !book || !board || !activePg) return;
+
+      try {
+        await engine.flushDirtyTiles();
+        persistBoardMetadata(board, true);
+
+        const dpi = resolveBookDpi(book);
+        const binding = normalizeMangaBindingDirection(book.bindingDirection);
+        const splitSlices: readonly ('left' | 'right')[] =
+          binding === 'rtl' ? ['right', 'left'] : ['left', 'right'];
+        const safeTitle =
+          book.title.replace(/[\\/:*?"<>|]/g, '_').trim() || 'shirobook';
+
+        const triggerDownload = (blob: Blob, fileName: string) => {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        };
+
+        if (options.scope === 'current') {
+          const isSpread = Boolean(activePg.isSpread);
+          const pageTombo = resolvePageTombo(book, activePg);
+          const includeTomboLayer = Boolean(
+            options.includeTomboLayer && pageTombo.enabled
+          );
+
+          if (isSpread && options.splitSpreads) {
+            const entries: Array<{name: string; data: Uint8Array}> = [];
+            for (let s = 0; s < splitSlices.length; s++) {
+              options.onProgress(s + 1, splitSlices.length);
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+              const blob = engine.exportActivePageToPsdBlob({
+                layers: board.layers,
+                backgroundColor: board.backgroundColor,
+                dpi,
+                isSpread: true,
+                slice: splitSlices[s],
+                tombo: pageTombo,
+                includeTomboLayer,
+              });
+              const buf = await blob.arrayBuffer();
+              entries.push({
+                name: `${String(s + 1).padStart(3, '0')}.psd`,
+                data: new Uint8Array(buf),
+              });
+            }
+            const zipBlob = createZipBlob(entries);
+            const pageIdx = Math.max(0, book.pageIds.indexOf(activePg.id)) + 1;
+            triggerDownload(
+              zipBlob,
+              `${safeTitle}_p${String(pageIdx).padStart(3, '0')}_split_psd.zip`
+            );
+            showToast(
+              `見開きページを${binding === 'rtl' ? '右→左' : '左→右'}で 2 枚の PSD (ZIP) に書き出しました`
+            );
+          } else {
+            options.onProgress(1, 1);
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+            const blob = engine.exportActivePageToPsdBlob({
+              layers: board.layers,
+              backgroundColor: board.backgroundColor,
+              dpi,
+              isSpread,
+              slice: 'full',
+              tombo: pageTombo,
+              includeTomboLayer,
+            });
+            const pageIdx = Math.max(0, book.pageIds.indexOf(activePg.id)) + 1;
+            triggerDownload(
+              blob,
+              `${safeTitle}_p${String(pageIdx).padStart(3, '0')}.psd`
+            );
+            showToast(
+              `PSD を出力しました（${board.layers.length}層・${dpi}dpi${includeTomboLayer ? '・トンボガイド付' : ''}）`
+            );
+          }
+          return;
+        }
+
+        // All pages sequential PSD ZIP export
+        const entries: Array<{name: string; data: Uint8Array}> = [];
+        const totalPages = book.pageIds.length;
+        let seqNumber = 0;
+
+        // Pre-count total output files for smooth progress
+        const pageMetaList: Array<{
+          pageId: string;
+          page: SketchbookPageRecord | null;
+          isSpread: boolean;
+          slices: readonly ('full' | 'left' | 'right')[];
+        }> = [];
+        let totalOutputs = 0;
+        for (let i = 0; i < totalPages; i++) {
+          const pid = book.pageIds[i];
+          const pg =
+            pid === activePg.id
+              ? activePg
+              : await adapter.loadPage(book.id, pid);
+          const isSpread = Boolean(pg?.isSpread);
+          const slices: readonly ('full' | 'left' | 'right')[] =
+            isSpread && options.splitSpreads ? splitSlices : ['full'];
+          totalOutputs += slices.length;
+          pageMetaList.push({pageId: pid, page: pg, isSpread, slices});
+        }
+
+        const padWidth = totalOutputs >= 1000 ? 4 : 3;
+
+        for (const item of pageMetaList) {
+          const pageTombo = resolvePageTombo(book, item.page);
+          const includeTomboLayer = Boolean(
+            options.includeTomboLayer && pageTombo.enabled
+          );
+
+          if (item.pageId === activePg.id) {
+            for (const sl of item.slices) {
+              seqNumber += 1;
+              options.onProgress(seqNumber, Math.max(1, totalOutputs));
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+              const blob = engine.exportActivePageToPsdBlob({
+                layers: board.layers,
+                backgroundColor: board.backgroundColor,
+                dpi,
+                isSpread: item.isSpread,
+                slice: sl,
+                tombo: pageTombo,
+                includeTomboLayer,
+              });
+              const buf = await blob.arrayBuffer();
+              entries.push({
+                name: `${String(seqNumber).padStart(padWidth, '0')}.psd`,
+                data: new Uint8Array(buf),
+              });
+            }
+          } else {
+            const dims = resolvePageDimensions(book, item.page);
+            const tiles = await adapter.loadPageTiles(book.id, item.pageId);
+            const blobs = await engine.exportArbitraryPageToPsdBlobs({
+              pageWidth: dims.width,
+              pageHeight: dims.height,
+              layers: item.page?.layers ?? createDefaultLayers(),
+              backgroundColor:
+                item.page?.backgroundColor ||
+                book.defaultBackgroundColor ||
+                '#FFFFFF',
+              dpi,
+              isSpread: item.isSpread,
+              slices: item.slices,
+              tombo: pageTombo,
+              includeTomboLayer,
+              tiles,
+            });
+            for (const blob of blobs) {
+              seqNumber += 1;
+              options.onProgress(seqNumber, Math.max(1, totalOutputs));
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+              const buf = await blob.arrayBuffer();
+              entries.push({
+                name: `${String(seqNumber).padStart(padWidth, '0')}.psd`,
+                data: new Uint8Array(buf),
+              });
+            }
+          }
+        }
+
+        const zipBlob = createZipBlob(entries);
+        triggerDownload(zipBlob, `${safeTitle}_psd_pages.zip`);
+        showToast(
+          `全 ${entries.length} ファイルの連番 PSD ZIP を書き出しました（${dpi}dpi）`
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'PSD ファイルの書き出しに失敗しました'
+        );
+      }
+    },
+    [persistBoardMetadata, showToast]
+  );
+
+  // Manga Workflow Handlers (Step 10: Spreads, Tombo, Panel Templates, 3-Layer Set)
+  const handleTogglePageSpread = useCallback(
+    async (targetPageId?: string) => {
+      const adapter = storageAdapterRef.current;
+      const engine = engineRef.current;
+      const book = activeBookRef.current;
+      const curPage = activePageRef.current;
+      if (!adapter || !engine || !book) return;
+
+      const resolvedId = targetPageId ?? curPage?.id;
+      if (!resolvedId) return;
+
+      if (curPage && resolvedId === curPage.id) {
+        if (transformSessionRef.current) {
+          commitActiveTransform(true);
+        }
+        if (activeGradientDraftRef.current) {
+          commitActiveGradientDraft(true);
+        }
+        const nextIsSpread = !curPage.isSpread;
+        const nextPage: SketchbookPageRecord = {
+          ...curPage,
+          isSpread: nextIsSpread,
+          updatedAt: Date.now(),
+        };
+        const nextDims = resolvePageDimensions(book, nextPage);
+        activePageRef.current = nextPage;
+        setActivePage(nextPage);
+        engine.setPageBounds({width: nextDims.width, height: nextDims.height});
+
+        const liveVw = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientWidth || viewportRef.current.vw)
+        );
+        const liveVh = Math.max(
+          1,
+          Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
+        );
+        const fitCam = computeBookFitCamera(book, liveVw, liveVh, nextPage);
+        cameraRef.current = fitCam;
+        setCamera(fitCam);
+
+        await adapter.savePage(nextPage);
+        if (activeBoardRef.current) {
+          persistBoardMetadata(activeBoardRef.current, true);
+        }
+        setMemoryAdvisory(
+          computeSketchbookMemoryAdvisory({
+            pageWidth: nextDims.width,
+            pageHeight: nextDims.height,
+            layerCount: nextPage.layers.length,
+            activeTileCount: engine.getTotalActiveTileCount(),
+            isTouchDevice,
+          })
+        );
+        requestRender();
+        showToast(
+          nextIsSpread
+            ? `見開きページに切り替えました (${nextDims.width}×${nextDims.height} px)`
+            : `単ページに切り替えました (${nextDims.width}×${nextDims.height} px)`
+        );
+        return;
+      }
+
+      // Toggle non-active page from PageOverviewModal
+      const loaded = await adapter.loadPage(book.id, resolvedId);
+      if (!loaded) return;
+      const nextPage: SketchbookPageRecord = {
+        ...loaded,
+        isSpread: !loaded.isSpread,
+        updatedAt: Date.now(),
+      };
+      await adapter.savePage(nextPage);
+      showToast(
+        nextPage.isSpread
+          ? '選択ページを見開きに設定しました'
+          : '選択ページを単ページに戻しました'
+      );
+    },
+    [
+      commitActiveGradientDraft,
+      commitActiveTransform,
+      isTouchDevice,
+      persistBoardMetadata,
+      requestRender,
+      showToast,
+    ]
+  );
+
+  const handleTogglePageTombo = useCallback(
+    async (targetPageId?: string) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      const curPage = activePageRef.current;
+      if (!adapter || !book) return;
+
+      const resolvedId = targetPageId ?? curPage?.id;
+      if (!resolvedId) return;
+
+      if (curPage && resolvedId === curPage.id) {
+        const currentTombo = resolvePageTombo(book, curPage);
+        const nextTombo: MangaTomboSettings = {
+          ...currentTombo,
+          enabled: !currentTombo.enabled,
+        };
+        const nextPage: SketchbookPageRecord = {
+          ...curPage,
+          tombo: nextTombo,
+          updatedAt: Date.now(),
+        };
+        activePageRef.current = nextPage;
+        setActivePage(nextPage);
+        await adapter.savePage(nextPage);
+        requestRender();
+        showToast(
+          nextTombo.enabled
+            ? 'トンボ枠を ON にしました'
+            : 'トンボ枠を OFF にしました'
+        );
+        return;
+      }
+
+      const loaded = await adapter.loadPage(book.id, resolvedId);
+      if (!loaded) return;
+      const currentTombo = resolvePageTombo(book, loaded);
+      const nextTombo: MangaTomboSettings = {
+        ...currentTombo,
+        enabled: !currentTombo.enabled,
+      };
+      await adapter.savePage({
+        ...loaded,
+        tombo: nextTombo,
+        updatedAt: Date.now(),
+      });
+      showToast(
+        nextTombo.enabled
+          ? '選択ページのトンボを ON にしました'
+          : '選択ページのトンボを OFF にしました'
+      );
+    },
+    [requestRender, showToast]
+  );
+
+  const handleSaveMangaTombo = useCallback(
+    async (
+      nextTombo: MangaTomboSettings,
+      nextBindingDirection: MangaBindingDirection,
+      applyAsBookDefault: boolean
+    ) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      const curPage = activePageRef.current;
+      if (!adapter || !book || !curPage) return;
+
+      const nextPage: SketchbookPageRecord = {
+        ...curPage,
+        tombo: nextTombo,
+        updatedAt: Date.now(),
+      };
+      activePageRef.current = nextPage;
+      setActivePage(nextPage);
+      await adapter.savePage(nextPage);
+
+      const bindingChanged =
+        normalizeMangaBindingDirection(book.bindingDirection) !==
+        nextBindingDirection;
+      if (bindingChanged || applyAsBookDefault) {
+        const nextBook: SketchbookRecord = {
+          ...book,
+          bindingDirection: nextBindingDirection,
+          defaultTombo: applyAsBookDefault ? nextTombo : book.defaultTombo,
+          updatedAt: Date.now(),
+        };
+        activeBookRef.current = nextBook;
+        setActiveBook(nextBook);
+        setSketchbooks((prev) =>
+          prev.map((b) => (b.id === nextBook.id ? nextBook : b))
+        );
+        await adapter.saveBook(nextBook);
+      }
+
+      requestRender();
+      showToast(
+        nextTombo.enabled
+          ? 'トンボ設定を適用しました'
+          : 'トンボ設定を保存しました（非表示）'
+      );
+    },
+    [requestRender, showToast]
+  );
+
+  const handleInsertMangaPanelTemplate = useCallback(
+    (options: MangaPanelInsertOptions) => {
+      const engine = engineRef.current;
+      const board = activeBoardRef.current;
+      const book = activeBookRef.current;
+      const page = activePageRef.current;
+      if (!engine || !board || !book || !page) return;
+
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
+
+      if (board.layers.length >= effectiveMaxLayers) {
+        showToast(`レイヤーは最大 ${effectiveMaxLayers} 枚までです`);
+        return;
+      }
+
+      const dims = resolvePageDimensions(book, page);
+      const dpi = resolveBookDpi(book);
+      const tombo = resolvePageTombo(book, page);
+      const rects = computeMangaPanelRects({
+        pageWidth: dims.width,
+        pageHeight: dims.height,
+        dpi,
+        isSpread: Boolean(page.isSpread),
+        tombo,
+        options,
+      });
+      if (rects.length === 0) return;
+
+      const panelCanvas = renderMangaPanelsToCanvas({
+        pageWidth: dims.width,
+        pageHeight: dims.height,
+        rects,
+        lineWidthPx: options.lineWidthPx,
+      });
+      if (!panelCanvas) return;
+
+      try {
+        const beforeSnapshot: LayerStructureSnapshot = {
+          layers: board.layers.map((l) => ({...l})),
+          activeLayerId: activeLayerIdRef.current,
+        };
+        const activeIdx = board.layers.findIndex(
+          (l) => l.id === activeLayerIdRef.current
+        );
+        const activeLayer = activeIdx >= 0 ? board.layers[activeIdx] : null;
+        const targetParentId = activeLayer?.isFolder
+          ? activeLayer.id
+          : (activeLayer?.parentFolderId ?? '');
+        const baseNew = createNextLayer(board.layers, targetParentId);
+        const newLayer: LayerConfig = {
+          ...baseNew,
+          name: 'コマ枠',
+        };
+
+        let draftLayers: LayerConfig[];
+        if (activeLayer?.isFolder && activeIdx >= 0) {
+          const expandedLayers = board.layers.map((l, idx) =>
+            idx === activeIdx ? {...l, folderExpanded: true} : l
+          );
+          draftLayers = [
+            ...expandedLayers.slice(0, activeIdx),
+            newLayer,
+            ...expandedLayers.slice(activeIdx),
+          ];
+        } else {
+          const insertAt = activeIdx >= 0 ? activeIdx + 1 : board.layers.length;
+          draftLayers = [
+            ...board.layers.slice(0, insertAt),
+            newLayer,
+            ...board.layers.slice(insertAt),
+          ];
+        }
+        const nextLayers = canonicalizeLayerTreeOrder(draftLayers);
+        const afterSnapshot: LayerStructureSnapshot = {
+          layers: nextLayers.map((l) => ({...l})),
+          activeLayerId: newLayer.id,
+        };
+
+        // Single atomic Undo step: creating the「コマ枠」layer + stamping all panel borders
+        engine.stampCanvasWithLayerStructureChange(
+          newLayer.id,
+          panelCanvas,
+          beforeSnapshot,
+          afterSnapshot
+        );
+        engine.syncLayerMetadata(nextLayers);
+        engine.invalidateCompositeCache();
+
+        const updated: BoardRecord = {
+          ...board,
+          layers: nextLayers,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        setActiveBoard(updated);
+        activeLayerIdRef.current = newLayer.id;
+        setActiveLayerId(newLayer.id);
+        selectedLayerIdsRef.current = [newLayer.id];
+        setSelectedLayerIds([newLayer.id]);
+        if (!pasteTargetManuallySetRef.current) {
+          setPasteTargetLayerId(newLayer.id);
+        }
+        setLayerThumbVersion((v) => v + 1);
+        scheduleBoardSave(updated, true);
+        scheduleTimelapseCommitCapture(updated.id);
+        requestRender();
+        showToast(`「コマ枠」レイヤーを作成し、${rects.length} コマを挿入しました`);
+      } finally {
+        panelCanvas.width = 0;
+        panelCanvas.height = 0;
+      }
+    },
+    [
+      commitActiveGradientDraft,
+      commitActiveTransform,
+      effectiveMaxLayers,
+      requestRender,
+      scheduleBoardSave,
+      scheduleTimelapseCommitCapture,
+      showToast,
+    ]
+  );
+
+  // Step 11: Insert Drawing Auxiliary Guide Template (immediate new guide layer OR floating placement)
+  const handleInsertDrawingGuide = useCallback(
+    (options: DrawingGuideOptions) => {
+      const engine = engineRef.current;
+      const board = activeBoardRef.current;
+      const book = activeBookRef.current;
+      const page = activePageRef.current;
+      if (!engine || !board || !book || !page) return;
+
+      if (transformSessionRef.current) {
+        commitActiveTransform(true);
+      }
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
+
+      const dims = resolvePageDimensions(book, page);
+      const rendered = renderDrawingGuideToCanvas({
+        pageWidth: dims.width,
+        pageHeight: dims.height,
+        options,
+      });
+      if (!rendered) {
+        showToast('描画補助ガイドの生成に失敗しました');
+        return;
+      }
+
+      if (options.insertMode === 'floating') {
+        let targetLayer = board.layers.find(
+          (l) => l.id === activeLayerIdRef.current
+        );
+        if (!targetLayer || !isLayerEditable(targetLayer, board.layers)) {
+          targetLayer = board.layers.find((l) =>
+            isLayerEditable(l, board.layers)
+          );
+        }
+        if (!targetLayer) {
+          rendered.canvas.width = 0;
+          rendered.canvas.height = 0;
+          showToast(
+            '配置可能なレイヤーがありません（ロック・非表示を解除してください）'
+          );
+          return;
+        }
+
+        const cam = cameraRef.current;
+        const {vw, vh} = viewportRef.current;
+        let worldWidth = rendered.width;
+        let worldHeight = rendered.height;
+        let centerWorld: Point2D = {x: dims.width * 0.5, y: dims.height * 0.5};
+        let initialRotation = 0;
+
+        if (options.mode === 'proportion') {
+          const maxFitW = (vw * 0.76) / Math.max(0.05, cam.zoom);
+          const maxFitH = (vh * 0.78) / Math.max(0.05, cam.zoom);
+          const fitScale = Math.min(
+            1,
+            maxFitW / Math.max(1, rendered.width),
+            maxFitH / Math.max(1, rendered.height)
+          );
+          worldWidth = Math.max(48, rendered.width * fitScale);
+          worldHeight = Math.max(48, rendered.height * fitScale);
+          centerWorld = {x: cam.x, y: cam.y};
+          initialRotation = normalizeAngleRad(-cam.rotation);
+        }
+
+        const started = engine.beginImageInsertTransform(
+          targetLayer.id,
+          rendered.canvas,
+          worldWidth,
+          worldHeight,
+          centerWorld,
+          initialRotation
+        );
+        if (!started) {
+          rendered.canvas.width = 0;
+          rendered.canvas.height = 0;
+          showToast('ガイドの仮配置を開始できませんでした');
+          return;
+        }
+
+        activeLayerIdRef.current = targetLayer.id;
+        setActiveLayerId(targetLayer.id);
+        setActivePopover(null);
+        setDrawingGuideModalMode(null);
+
+        activeSelectionRef.current = started.baseRegion;
+        setActiveSelection(started.baseRegion);
+
+        activeImageSourceRef.current = null;
+        setActiveImageSource(null);
+        setShowImageTrimModal(false);
+
+        const session: ActiveTransformSession = {
+          targetLayerIds: started.layerIds,
+          sourceBounds: started.sourceBounds,
+          originCenter: started.originCenter,
+          initialCenter: {...centerWorld},
+          initialRotation,
+          transform: started.transform,
+          mode: 'image',
+        };
+        clearTransformHistory();
+        transformSessionRef.current = session;
+        setTransformSession(session);
+        requestRender();
+        showToast(
+          `${targetLayer.name}へ${rendered.suggestedName}を仮配置（移動・拡縮・回転後に「確定」）`
+        );
+        return;
+      }
+
+      // Immediate mode: create new guide layer (default 55% opacity) + stamp in 1 atomic Undo step
+      if (board.layers.length >= effectiveMaxLayers) {
+        rendered.canvas.width = 0;
+        rendered.canvas.height = 0;
+        showToast(`レイヤーは最大 ${effectiveMaxLayers} 枚までです`);
+        return;
+      }
+
+      try {
+        const beforeSnapshot: LayerStructureSnapshot = {
+          layers: board.layers.map((l) => ({...l})),
+          activeLayerId: activeLayerIdRef.current,
+        };
+        const activeIdx = board.layers.findIndex(
+          (l) => l.id === activeLayerIdRef.current
+        );
+        const activeLayer = activeIdx >= 0 ? board.layers[activeIdx] : null;
+        const targetParentId = activeLayer?.isFolder
+          ? activeLayer.id
+          : (activeLayer?.parentFolderId ?? '');
+        const baseNew = createNextLayer(board.layers, targetParentId);
+        const guideOpacity = Math.max(0.1, Math.min(1, options.layerOpacity));
+        const newLayer: LayerConfig = {
+          ...baseNew,
+          name: rendered.suggestedName,
+          opacity: guideOpacity,
+          colorTag: '#38BDF8',
+        };
+
+        let draftLayers: LayerConfig[];
+        if (activeLayer?.isFolder && activeIdx >= 0) {
+          const expandedLayers = board.layers.map((l, idx) =>
+            idx === activeIdx ? {...l, folderExpanded: true} : l
+          );
+          draftLayers = [
+            ...expandedLayers.slice(0, activeIdx),
+            newLayer,
+            ...expandedLayers.slice(activeIdx),
+          ];
+        } else {
+          const insertAt = activeIdx >= 0 ? activeIdx + 1 : board.layers.length;
+          draftLayers = [
+            ...board.layers.slice(0, insertAt),
+            newLayer,
+            ...board.layers.slice(insertAt),
+          ];
+        }
+        const nextLayers = canonicalizeLayerTreeOrder(draftLayers);
+        const afterSnapshot: LayerStructureSnapshot = {
+          layers: nextLayers.map((l) => ({...l})),
+          activeLayerId: newLayer.id,
+        };
+
+        engine.stampCanvasWithLayerStructureChange(
+          newLayer.id,
+          rendered.canvas,
+          beforeSnapshot,
+          afterSnapshot
+        );
+        engine.syncLayerMetadata(nextLayers);
+        engine.invalidateCompositeCache();
+
+        const updated: BoardRecord = {
+          ...board,
+          layers: nextLayers,
+          updatedAt: Date.now(),
+        };
+        activeBoardRef.current = updated;
+        setActiveBoard(updated);
+        activeLayerIdRef.current = newLayer.id;
+        setActiveLayerId(newLayer.id);
+        selectedLayerIdsRef.current = [newLayer.id];
+        setSelectedLayerIds([newLayer.id]);
+        if (!pasteTargetManuallySetRef.current) {
+          setPasteTargetLayerId(newLayer.id);
+        }
+        setLayerThumbVersion((v) => v + 1);
+        scheduleBoardSave(updated, true);
+        scheduleTimelapseCommitCapture(updated.id);
+        requestRender();
+        showToast(
+          `「${newLayer.name}」レイヤーを挿入しました（不透明度 ${Math.round(
+            guideOpacity * 100
+          )}%）`
+        );
+      } finally {
+        rendered.canvas.width = 0;
+        rendered.canvas.height = 0;
+      }
+    },
+    [
+      clearTransformHistory,
+      commitActiveGradientDraft,
+      commitActiveTransform,
+      effectiveMaxLayers,
+      requestRender,
+      scheduleBoardSave,
+      scheduleTimelapseCommitCapture,
+      showToast,
+    ]
+  );
+
+  const handleCreateMangaNameThreeLayers = useCallback(() => {
+    const engine = engineRef.current;
+    const board = activeBoardRef.current;
+    if (!engine || !board) return;
+
+    if (transformSessionRef.current) {
+      commitActiveTransform(true);
+    }
+    if (activeGradientDraftRef.current) {
+      commitActiveGradientDraft(true);
+    }
+
+    // Bottom-to-top stacking order: ラフ・ネーム (bottom, sky-blue) -> コマ枠 (mid) -> メモ (top, amber)
+    const desiredSpecs: ReadonlyArray<{name: string; colorTag: string}> = [
+      {name: 'ラフ・ネーム', colorTag: '#38BDF8'},
+      {name: 'コマ枠', colorTag: ''},
+      {name: 'メモ', colorTag: '#F59E0B'},
+    ];
+
+    const existingByName = new Map<string, LayerConfig>();
+    for (const l of board.layers) {
+      if (!l.isFolder && !existingByName.has(l.name)) {
+        existingByName.set(l.name, l);
+      }
+    }
+
+    const missingSpecs = desiredSpecs.filter((s) => !existingByName.has(s.name));
+    if (missingSpecs.length === 0) {
+      const roughLayer = existingByName.get('ラフ・ネーム');
+      if (roughLayer) {
+        activeLayerIdRef.current = roughLayer.id;
+        setActiveLayerId(roughLayer.id);
+        selectedLayerIdsRef.current = [roughLayer.id];
+        setSelectedLayerIds([roughLayer.id]);
+      }
+      showToast('ネーム用3層はすでに揃っています（「ラフ・ネーム」を選択）');
+      return;
+    }
+
+    if (board.layers.length + missingSpecs.length > effectiveMaxLayers) {
+      showToast(
+        `レイヤー上限（最大 ${effectiveMaxLayers} 枚）を超えるため追加できません`
+      );
+      return;
+    }
+
+    const beforeSnapshot: LayerStructureSnapshot = {
+      layers: board.layers.map((l) => ({...l})),
+      activeLayerId: activeLayerIdRef.current,
+    };
+
+    const workingLayers = [...board.layers];
+    const createdByName = new Map<string, LayerConfig>();
+    for (const spec of missingSpecs) {
+      const baseNew = createNextLayer(workingLayers, '');
+      const created: LayerConfig = {
+        ...baseNew,
+        name: spec.name,
+        colorTag: spec.colorTag,
+      };
+      workingLayers.push(created);
+      createdByName.set(spec.name, created);
+    }
+
+    const nextLayers = canonicalizeLayerTreeOrder(workingLayers);
+    const targetActiveLayer =
+      createdByName.get('ラフ・ネーム') ??
+      existingByName.get('ラフ・ネーム') ??
+      nextLayers[nextLayers.length - 1];
+
+    const afterSnapshot: LayerStructureSnapshot = {
+      layers: nextLayers.map((l) => ({...l})),
+      activeLayerId: targetActiveLayer.id,
+    };
+
+    // Single atomic Undo step for creating all missing rough layers
+    engine.recordLayerStructureChange(beforeSnapshot, afterSnapshot);
+    engine.syncLayerMetadata(nextLayers);
+    engine.invalidateCompositeCache();
+
+    const updated: BoardRecord = {
+      ...board,
+      layers: nextLayers,
+      updatedAt: Date.now(),
+    };
+    activeBoardRef.current = updated;
+    setActiveBoard(updated);
+    activeLayerIdRef.current = targetActiveLayer.id;
+    setActiveLayerId(targetActiveLayer.id);
+    selectedLayerIdsRef.current = [targetActiveLayer.id];
+    setSelectedLayerIds([targetActiveLayer.id]);
+    if (!pasteTargetManuallySetRef.current) {
+      setPasteTargetLayerId(targetActiveLayer.id);
+    }
+    setLayerThumbVersion((v) => v + 1);
+    scheduleBoardSave(updated, true);
+    requestRender();
+
+    const createdNames = missingSpecs.map((s) => `「${s.name}」`).join('・');
+    showToast(`${createdNames}を作成し、「ラフ・ネーム」を選択しました`);
+  }, [
+    commitActiveGradientDraft,
+    commitActiveTransform,
+    effectiveMaxLayers,
+    requestRender,
+    scheduleBoardSave,
+    showToast,
+  ]);
+
+  const handleImportPsdFile = useCallback(
+    async (file: File) => {
+      const adapter = storageAdapterRef.current;
+      const engine = engineRef.current;
+      if (!adapter || !engine) return;
+      try {
+        setStorageBusyMessage(`「${file.name}」のPSDを解析・読み込み中...`);
+        await engine.flushDirtyTiles();
+        if (activeBoardRef.current) {
+          persistBoardMetadata(activeBoardRef.current, true);
+        }
+
+        const imported = await importPsdFile(file);
+        const {book, firstPage} = createNewSketchbook({
+          title: imported.title,
+          pageWidth: imported.width,
+          pageHeight: imported.height,
+          sizePreset: 'custom',
+          dpi: imported.dpi,
+          defaultBackgroundColor: imported.backgroundColor,
+        });
+        firstPage.layers = imported.layers;
+
+        await adapter.saveBook(book);
+        await adapter.savePage(firstPage);
+
+        const allTiles: TileRecord[] = [];
+        for (const [layerId, layerCanvas] of imported.layerCanvases.entries()) {
+          try {
+            const recs = await engine.sliceCanvasToTileRecords(
+              firstPage.id,
+              layerId,
+              layerCanvas
+            );
+            allTiles.push(...recs);
+          } finally {
+            layerCanvas.width = 0;
+            layerCanvas.height = 0;
+          }
+        }
+        if (allTiles.length > 0) {
+          await adapter.savePageTilesBatch(book.id, firstPage.id, allTiles, []);
+        }
+
+        const refreshed = await adapter.listBooks();
+        setSketchbooks(refreshed);
+        await openSketchbookPage(adapter, book, firstPage.id);
+        setShowBoardDrawer(false);
+
+        const extraNotes: string[] = [];
+        if (imported.wasRescaled) {
+          extraNotes.push(`${imported.width}×${imported.height}へ自動フィット`);
+        }
+        if (imported.truncatedLayerCount > 0) {
+          extraNotes.push(
+            `上限超過のため ${imported.truncatedLayerCount} 層を省略`
+          );
+        }
+        const suffix =
+          extraNotes.length > 0 ? `（${extraNotes.join('・')}）` : '';
+        showToast(
+          `PSD「${book.title}」（${imported.layers.length}層・${imported.dpi}dpi）を読み込みました${suffix}`
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'PSDファイルの読み込みに失敗しました'
+        );
+      } finally {
+        setStorageBusyMessage(null);
+      }
+    },
+    [openSketchbookPage, persistBoardMetadata, showToast]
+  );
+
+  const handleExportAllPagesSequential = useCallback(
+    async (options: SequentialExportOptions) => {
+      const adapter = storageAdapterRef.current;
+      const book = activeBookRef.current;
+      const engine = engineRef.current;
+      if (!adapter || !book || !engine) return;
+
+      try {
+        await engine.flushDirtyTiles();
+        if (activeBoardRef.current) {
+          persistBoardMetadata(activeBoardRef.current, true);
+        }
+
+        const total = book.pageIds.length;
+        const padWidth = total >= 1000 ? 4 : 3;
+        const ext = options.format === 'jpeg' ? 'jpg' : 'png';
+        const dpi = resolveBookDpi(book);
+        const entries: Array<{name: string; data: Uint8Array}> = [];
+
+        for (let i = 0; i < total; i++) {
+          const pageId = book.pageIds[i];
+          options.onProgress(i + 1, total);
+          // Yield a frame so the progress bar updates smoothly
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+
+          let blob: Blob;
+          if (pageId === activePageRef.current?.id && activeBoardRef.current) {
+            const curTombo = resolvePageTombo(book, activePageRef.current);
+            const exported = await engine.exportFullPageImage({
+              layers: activeBoardRef.current.layers,
+              format: options.format,
+              includeBackground: options.includeBackground,
+              backgroundColor: activeBoardRef.current.backgroundColor,
+              grid: resolveBoardGridSettings(activeBoardRef.current.grid),
+              includeGrid: options.includeGrid,
+              tomboOverlay: {
+                tombo: curTombo,
+                dpi,
+                isSpread: Boolean(activePageRef.current.isSpread),
+              },
+              includeTombo: Boolean(options.includeTombo && curTombo.enabled),
+              dpi,
+              jpegQuality: options.jpegQuality,
+            });
+            blob = exported.blob;
+          } else {
+            const page = await adapter.loadPage(book.id, pageId);
+            const tiles = await adapter.loadPageTiles(book.id, pageId);
+            const pageDims = resolvePageDimensions(book, page);
+            const pageTombo = resolvePageTombo(book, page);
+            blob = await engine.exportArbitraryPageFromTiles({
+              pageWidth: pageDims.width,
+              pageHeight: pageDims.height,
+              layers: page?.layers ?? createDefaultLayers(),
+              backgroundColor:
+                page?.backgroundColor || book.defaultBackgroundColor || '#FFFFFF',
+              grid: resolveBoardGridSettings(page?.grid ?? book.defaultGrid),
+              includeBackground: options.includeBackground,
+              includeGrid: options.includeGrid,
+              tomboOverlay: {
+                tombo: pageTombo,
+                dpi,
+                isSpread: Boolean(page?.isSpread),
+              },
+              includeTombo: Boolean(options.includeTombo && pageTombo.enabled),
+              format: options.format,
+              jpegQuality: options.jpegQuality,
+              dpi,
+              tiles,
+            });
+          }
+
+          const arrBuf = await blob.arrayBuffer();
+          entries.push({
+            name: `${String(i + 1).padStart(padWidth, '0')}.${ext}`,
+            data: new Uint8Array(arrBuf),
+          });
+        }
+
+        const zipBlob = createZipBlob(entries);
+        const safeTitle =
+          book.title.replace(/[\\/:*?"<>|]/g, '_').trim() || 'shirobook';
+        const url = URL.createObjectURL(zipBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeTitle}_pages_${ext}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        showToast(
+          `全 ${total} ページを連番 ${ext.toUpperCase()} ZIP で書き出しました`
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : '全ページ連番ZIP書き出しに失敗しました'
+        );
+      }
+    },
+    [persistBoardMetadata, showToast]
+  );
+
   const handlePrintBookPdf = useCallback(async () => {
     const adapter = storageAdapterRef.current;
     const book = activeBookRef.current;
@@ -3487,9 +6315,11 @@ export default function App() {
         persistBoardMetadata(activeBoardRef.current, true);
       }
 
+      const dpi = resolveBookDpi(book);
       const pageImages: string[] = [];
       for (const pageId of book.pageIds) {
         if (pageId === activePageRef.current?.id && activeBoardRef.current) {
+          const curTombo = resolvePageTombo(book, activePageRef.current);
           const exported = await engine.exportFullPageImage({
             layers: activeBoardRef.current.layers,
             format: 'png',
@@ -3497,6 +6327,12 @@ export default function App() {
             backgroundColor: activeBoardRef.current.backgroundColor,
             grid: resolveBoardGridSettings(activeBoardRef.current.grid),
             includeGrid: false,
+            tomboOverlay: {
+              tombo: curTombo,
+              dpi,
+              isSpread: Boolean(activePageRef.current.isSpread),
+            },
+            includeTombo: Boolean(curTombo.enabled && curTombo.showOnExport),
           });
           pageImages.push(exported.previewUrl);
         } else {
@@ -3517,7 +6353,8 @@ export default function App() {
         }
       }
 
-      const isLandscape = book.pageWidth > book.pageHeight;
+      const activeDims = resolvePageDimensions(book, activePageRef.current);
+      const isLandscape = activeDims.width > activeDims.height;
       const iframe = document.createElement('iframe');
       iframe.style.position = 'fixed';
       iframe.style.right = '0';
@@ -3558,18 +6395,17 @@ export default function App() {
     }
   }, [persistBoardMetadata, showToast]);
 
-  const handleReorderLayer = useCallback(
-    (sourceId: LayerId, targetIndex: number) => {
-      const board = activeBoardRef.current;
-      if (!board) return;
-      const fromIdx = board.layers.findIndex((l) => l.id === sourceId);
-      if (fromIdx < 0) return;
-      if (board.layers[fromIdx]?.locked) return;
-      const clampedTarget = Math.max(
-        0,
-        Math.min(board.layers.length - 1, targetIndex)
-      );
-      if (fromIdx === clampedTarget) return;
+  const commitLayerTreeReorder = useCallback(
+    (board: BoardRecord, nextLayers: LayerConfig[]) => {
+      const changed =
+        nextLayers.length !== board.layers.length ||
+        nextLayers.some(
+          (l, i) =>
+            l.id !== board.layers[i]?.id ||
+            (l.parentFolderId ?? '') !==
+              (board.layers[i]?.parentFolderId ?? '')
+        );
+      if (!changed) return;
 
       if (transformSessionRef.current) {
         commitActiveTransform(true);
@@ -3578,10 +6414,6 @@ export default function App() {
         layers: board.layers.map((l) => ({...l})),
         activeLayerId: activeLayerIdRef.current,
       };
-      const reordered = [...board.layers];
-      const [moved] = reordered.splice(fromIdx, 1);
-      reordered.splice(clampedTarget, 0, moved);
-      const nextLayers = reindexLayers(reordered);
       const afterSnapshot: LayerStructureSnapshot = {
         layers: nextLayers.map((l) => ({...l})),
         activeLayerId: activeLayerIdRef.current,
@@ -3595,6 +6427,7 @@ export default function App() {
         layers: nextLayers,
         updatedAt: Date.now(),
       };
+      engineRef.current?.syncLayerMetadata(nextLayers);
       engineRef.current?.invalidateCompositeCache();
       activeBoardRef.current = updated;
       setActiveBoard(updated);
@@ -3604,33 +6437,206 @@ export default function App() {
     [commitActiveTransform, requestRender, scheduleBoardSave]
   );
 
+  const handleMoveLayersByDrop = useCallback(
+    (
+      movedIds: readonly LayerId[],
+      targetId: LayerId | null,
+      placement: LayerDropPlacement
+    ) => {
+      const board = activeBoardRef.current;
+      if (!board || movedIds.length === 0) return;
+      const roots = deduplicateSelectedLayerRoots(movedIds, board.layers);
+      if (roots.length === 0) return;
+      if (
+        roots.some((rid) => {
+          const layer = board.layers.find((l) => l.id === rid);
+          return !layer || isLayerEffectivelyLocked(layer, board.layers);
+        })
+      ) {
+        return;
+      }
+      const nextLayers = moveLayerBlocksByDrop(
+        board.layers,
+        roots,
+        targetId,
+        placement
+      );
+      commitLayerTreeReorder(board, nextLayers);
+    },
+    [commitLayerTreeReorder]
+  );
+
+  const handleMoveLayerByDrop = useCallback(
+    (
+      movedId: LayerId,
+      targetId: LayerId | null,
+      placement: LayerDropPlacement
+    ) => {
+      const ids =
+        selectedLayerIdsRef.current.length > 1 &&
+        selectedLayerIdsRef.current.includes(movedId)
+          ? selectedLayerIdsRef.current
+          : [movedId];
+      handleMoveLayersByDrop(ids, targetId, placement);
+    },
+    [handleMoveLayersByDrop]
+  );
+
+  const handleReorderLayer = useCallback(
+    (sourceId: LayerId, targetIndex: number) => {
+      const board = activeBoardRef.current;
+      if (!board) return;
+      const fromIdx = board.layers.findIndex((l) => l.id === sourceId);
+      if (fromIdx < 0) return;
+      if (isLayerEffectivelyLocked(board.layers[fromIdx], board.layers)) return;
+      const clampedTarget = Math.max(
+        0,
+        Math.min(board.layers.length - 1, targetIndex)
+      );
+      if (fromIdx === clampedTarget) return;
+
+      const targetLayer = board.layers[clampedTarget];
+      if (!targetLayer || targetLayer.id === sourceId) return;
+      const placement: LayerDropPlacement =
+        clampedTarget > fromIdx ? 'aboveTarget' : 'belowTarget';
+      const nextLayers = moveLayerBlockByDrop(
+        board.layers,
+        sourceId,
+        targetLayer.id,
+        placement
+      );
+      commitLayerTreeReorder(board, nextLayers);
+    },
+    [commitLayerTreeReorder]
+  );
+
   const handleMoveLayer = useCallback(
     (id: LayerId, direction: 'up' | 'down') => {
       const board = activeBoardRef.current;
       if (!board) return;
-      const idx = board.layers.findIndex((l) => l.id === id);
-      if (idx < 0 || board.layers[idx]?.locked) return;
-      const targetIdx = direction === 'up' ? idx + 1 : idx - 1;
-      if (targetIdx < 0 || targetIdx >= board.layers.length) return;
-      handleReorderLayer(id, targetIdx);
+      const isBatch =
+        selectedLayerIdsRef.current.length > 1 &&
+        selectedLayerIdsRef.current.includes(id);
+      if (isBatch) {
+        const roots = deduplicateSelectedLayerRoots(
+          selectedLayerIdsRef.current,
+          board.layers
+        );
+        if (
+          roots.some((rid) => {
+            const layer = board.layers.find((l) => l.id === rid);
+            return !layer || isLayerEffectivelyLocked(layer, board.layers);
+          })
+        ) {
+          return;
+        }
+        const nextLayers = stepMoveLayerBlocks(
+          board.layers,
+          roots,
+          direction === 'up'
+        );
+        commitLayerTreeReorder(board, nextLayers);
+        return;
+      }
+      const target = board.layers.find((l) => l.id === id);
+      if (!target || isLayerEffectivelyLocked(target, board.layers)) return;
+      const nextLayers = stepMoveLayerBlock(
+        board.layers,
+        id,
+        direction === 'up'
+      );
+      commitLayerTreeReorder(board, nextLayers);
     },
-    [handleReorderLayer]
+    [commitLayerTreeReorder]
   );
 
   const handleHasLayerPixels = useCallback((id: LayerId): boolean => {
-    return engineRef.current?.hasLayerPixels(id) ?? false;
+    const engine = engineRef.current;
+    const board = activeBoardRef.current;
+    if (!engine) return false;
+    if (board) {
+      const idx = board.layers.findIndex((l) => l.id === id);
+      if (idx >= 0 && board.layers[idx].isFolder) {
+        const {start, end} = collectLayerSubtreeRange(idx, board.layers);
+        for (let i = start; i < end; i++) {
+          if (!board.layers[i].isFolder && engine.hasLayerPixels(board.layers[i].id)) {
+            return true;
+          }
+        }
+        return false;
+      }
+    }
+    return engine.hasLayerPixels(id);
   }, []);
+
+  const applyBatchLayerAttributeChange = useCallback(
+    (
+      id: LayerId,
+      updater: (layer: LayerConfig, targetSet: ReadonlySet<LayerId>) => LayerConfig,
+      options?: {invalidateComposite?: boolean; recordHistoryOnBatch?: boolean}
+    ) => {
+      const board = activeBoardRef.current;
+      if (!board) return;
+      const isBatch =
+        selectedLayerIdsRef.current.length > 1 &&
+        selectedLayerIdsRef.current.includes(id);
+      const targetSet = new Set<LayerId>(
+        isBatch ? selectedLayerIdsRef.current : [id]
+      );
+      const beforeSnapshot: LayerStructureSnapshot | null =
+        isBatch && options?.recordHistoryOnBatch
+          ? {
+              layers: board.layers.map((l) => ({...l})),
+              activeLayerId: activeLayerIdRef.current,
+            }
+          : null;
+      const nextLayers = board.layers.map((l) => updater(l, targetSet));
+      if (beforeSnapshot) {
+        engineRef.current?.recordLayerStructureChange(beforeSnapshot, {
+          layers: nextLayers.map((l) => ({...l})),
+          activeLayerId: activeLayerIdRef.current,
+        });
+      }
+      const updated: BoardRecord = {
+        ...board,
+        layers: nextLayers,
+        updatedAt: Date.now(),
+      };
+      activeBoardRef.current = updated;
+      setActiveBoard(updated);
+      engineRef.current?.syncLayerMetadata(nextLayers);
+      if (options?.invalidateComposite !== false) {
+        engineRef.current?.invalidateCompositeCache();
+      }
+      scheduleBoardSave(updated, true);
+      requestRender();
+    },
+    [requestRender, scheduleBoardSave]
+  );
 
   const handleToggleLayerVisibility = useCallback(
     (id: LayerId) => {
       if (transformSessionRef.current) {
         commitActiveTransform(true);
       }
-      updateActiveBoardLayers((l) =>
-        l.id === id ? {...l, visible: !l.visible} : l
+      const board = activeBoardRef.current;
+      const clicked = board?.layers.find((l) => l.id === id);
+      if (!clicked) return;
+      const nextVisible = !clicked.visible;
+      applyBatchLayerAttributeChange(
+        id,
+        (l, targetSet) => (targetSet.has(l.id) ? {...l, visible: nextVisible} : l),
+        {recordHistoryOnBatch: true}
       );
+      if (activeBoardRef.current) {
+        scheduleTimelapseCommitCapture(activeBoardRef.current.id);
+      }
     },
-    [commitActiveTransform, updateActiveBoardLayers]
+    [
+      applyBatchLayerAttributeChange,
+      commitActiveTransform,
+      scheduleTimelapseCommitCapture,
+    ]
   );
 
   const handleToggleLayerLock = useCallback(
@@ -3638,45 +6644,194 @@ export default function App() {
       if (transformSessionRef.current) {
         commitActiveTransform(true);
       }
-      updateActiveBoardLayers((l) =>
-        l.id === id ? {...l, locked: !l.locked} : l
+      const board = activeBoardRef.current;
+      const clicked = board?.layers.find((l) => l.id === id);
+      if (!clicked) return;
+      const nextLocked = !clicked.locked;
+      applyBatchLayerAttributeChange(
+        id,
+        (l, targetSet) => (targetSet.has(l.id) ? {...l, locked: nextLocked} : l),
+        {invalidateComposite: false, recordHistoryOnBatch: true}
       );
     },
-    [commitActiveTransform, updateActiveBoardLayers]
+    [applyBatchLayerAttributeChange, commitActiveTransform]
   );
 
   const handleChangeLayerOpacity = useCallback(
     (id: LayerId, opacity: number) => {
-      updateActiveBoardLayers((l) => (l.id === id ? {...l, opacity} : l));
+      applyBatchLayerAttributeChange(id, (l, targetSet) =>
+        targetSet.has(l.id) ? {...l, opacity} : l
+      );
+    },
+    [applyBatchLayerAttributeChange]
+  );
+
+  const handleChangeLayerBlendMode = useCallback(
+    (id: LayerId, blendMode: LayerBlendMode) => {
+      applyBatchLayerAttributeChange(
+        id,
+        (l, targetSet) => (targetSet.has(l.id) ? {...l, blendMode} : l),
+        {recordHistoryOnBatch: true}
+      );
+    },
+    [applyBatchLayerAttributeChange]
+  );
+
+  const handleToggleLayerClip = useCallback(
+    (id: LayerId) => {
+      const board = activeBoardRef.current;
+      const clicked = board?.layers.find((l) => l.id === id);
+      if (!clicked) return;
+      const nextClip = !clicked.clipToBelow;
+      applyBatchLayerAttributeChange(
+        id,
+        (l, targetSet) =>
+          targetSet.has(l.id) ? {...l, clipToBelow: nextClip} : l,
+        {recordHistoryOnBatch: true}
+      );
+    },
+    [applyBatchLayerAttributeChange]
+  );
+
+  const handleToggleLayerAlphaLock = useCallback(
+    (id: LayerId) => {
+      const board = activeBoardRef.current;
+      const clicked = board?.layers.find((l) => l.id === id);
+      if (!clicked) return;
+      const nextAlphaLock = !clicked.alphaLock;
+      applyBatchLayerAttributeChange(
+        id,
+        (l, targetSet) =>
+          targetSet.has(l.id) && !l.isFolder
+            ? {...l, alphaLock: nextAlphaLock}
+            : l,
+        {invalidateComposite: false, recordHistoryOnBatch: true}
+      );
+    },
+    [applyBatchLayerAttributeChange]
+  );
+
+  const handleToggleFolderExpanded = useCallback(
+    (id: LayerId) => {
+      updateActiveBoardLayers(
+        (l) =>
+          l.id === id && l.isFolder
+            ? {...l, folderExpanded: !(l.folderExpanded !== false)}
+            : l,
+        {invalidateComposite: false}
+      );
     },
     [updateActiveBoardLayers]
   );
 
+  const handleChangeLayerColorTag = useCallback(
+    (id: LayerId, colorTag: string) => {
+      applyBatchLayerAttributeChange(
+        id,
+        (l, targetSet) => (targetSet.has(l.id) ? {...l, colorTag} : l),
+        {invalidateComposite: false, recordHistoryOnBatch: true}
+      );
+    },
+    [applyBatchLayerAttributeChange]
+  );
+
   const handleRenameLayer = useCallback(
     (id: LayerId, newName: string) => {
-      updateActiveBoardLayers((l) => (l.id === id ? {...l, name: newName} : l));
+      updateActiveBoardLayers(
+        (l) => (l.id === id ? {...l, name: newName} : l),
+        {invalidateComposite: false}
+      );
     },
     [updateActiveBoardLayers]
   );
 
   const handleClearLayer = useCallback(
     (id: LayerId) => {
-      const targetLayer = activeBoardRef.current?.layers.find(
-        (l) => l.id === id
-      );
-      if (targetLayer?.locked) {
-        showToast(`${targetLayer.name} はロック中です（解除後にクリアできます）`);
+      const board = activeBoardRef.current;
+      if (!board) return;
+      const targetRoots =
+        selectedLayerIdsRef.current.length > 1 &&
+        selectedLayerIdsRef.current.includes(id)
+          ? selectedLayerIdsRef.current
+          : [id];
+
+      const expandedIds = collectSelectedSubtreeIds(targetRoots, board.layers);
+      const clearableIds = board.layers
+        .filter(
+          (l) =>
+            expandedIds.has(l.id) &&
+            !l.isFolder &&
+            !isLayerEffectivelyLocked(l, board.layers)
+        )
+        .map((l) => l.id);
+
+      if (clearableIds.length === 0) {
+        const singleTarget =
+          targetRoots.length === 1
+            ? board.layers.find((l) => l.id === targetRoots[0])
+            : null;
+        if (
+          singleTarget &&
+          !singleTarget.isFolder &&
+          isLayerEffectivelyLocked(singleTarget, board.layers)
+        ) {
+          showToast(
+            `${singleTarget.name} はロック中です（解除後にクリアできます）`
+          );
+        } else {
+          showToast(
+            'クリア可能な通常レイヤーがありません（ロック状態を確認してください）'
+          );
+        }
         return;
       }
+
       if (transformSessionRef.current) {
         clearImageQueue();
         cancelActiveTransform();
       }
-      engineRef.current?.clearLayer(id);
+
+      const activeSelection = activeSelectionRef.current;
+      if (activeSelection) {
+        const touched =
+          engineRef.current?.clearSelection(clearableIds, activeSelection) ?? 0;
+        if (touched > 0) {
+          setLayerThumbVersion((v) => v + 1);
+          scheduleTimelapseCommitCapture(board.id);
+        }
+        requestRender();
+        showToast(
+          touched > 0
+            ? clearableIds.length > 1
+              ? `${clearableIds.length}枚のレイヤーの選択範囲内を消去しました`
+              : '選択範囲内を消去しました'
+            : '選択範囲内に消去対象の描画がありません'
+        );
+        return;
+      }
+
+      const cleared =
+        engineRef.current?.clearLayersWithHistory(clearableIds) ?? false;
+      if (cleared) {
+        setLayerThumbVersion((v) => v + 1);
+        scheduleTimelapseCommitCapture(board.id);
+      }
       requestRender();
-      showToast('レイヤーの描画をクリアしました');
+      showToast(
+        cleared
+          ? clearableIds.length > 1
+            ? `${clearableIds.length}枚のレイヤーの描画をクリアしました`
+            : 'レイヤーの描画をクリアしました'
+          : 'クリア対象の描画がありません'
+      );
     },
-    [cancelActiveTransform, clearImageQueue, requestRender, showToast]
+    [
+      cancelActiveTransform,
+      clearImageQueue,
+      requestRender,
+      scheduleTimelapseCommitCapture,
+      showToast,
+    ]
   );
 
   // Selection Action Bar Operations
@@ -3685,11 +6840,17 @@ export default function App() {
     if (!board) return false;
     const layer = board.layers.find((l) => l.id === activeLayerIdRef.current);
     if (!layer) return false;
-    if (!layer.visible) {
+    if (layer.isFolder) {
+      showToast(
+        'フォルダには直接編集できません（中のレイヤーを選択してください）'
+      );
+      return false;
+    }
+    if (!isLayerEffectivelyVisible(layer, board.layers)) {
       showToast(`${layer.name} は非表示です（表示ONで編集できます）`);
       return false;
     }
-    if (layer.locked) {
+    if (isLayerEffectivelyLocked(layer, board.layers)) {
       showToast(`${layer.name} はロック中です（ロック解除で編集できます）`);
       return false;
     }
@@ -3786,6 +6947,37 @@ export default function App() {
       const region = activeSelectionRef.current;
       if (!engine || !board) return;
       if (!region) {
+        if (mode === 'copy') {
+          const selectedRoots = deduplicateSelectedLayerRoots(
+            selectedLayerIdsRef.current,
+            board.layers
+          );
+          if (selectedRoots.length > 1) {
+            copiedFolderRef.current = {
+              boardId: board.id,
+              rootIds: selectedRoots,
+              copiedAt: Date.now(),
+            };
+            showToast(
+              `選択した${selectedRoots.length}項目をコピーしました（Cmd/Ctrl+V で構造ごと複製）`
+            );
+            return;
+          }
+          const activeObj = board.layers.find(
+            (l) => l.id === activeLayerIdRef.current
+          );
+          if (activeObj?.isFolder) {
+            copiedFolderRef.current = {
+              boardId: board.id,
+              rootIds: [activeObj.id],
+              copiedAt: Date.now(),
+            };
+            showToast(
+              `フォルダ「${activeObj.name}」をコピーしました（Cmd/Ctrl+V で構造ごと複製）`
+            );
+            return;
+          }
+        }
         showToast(
           mode === 'cut'
             ? '選択範囲を作成してから切り取ってください'
@@ -3793,6 +6985,7 @@ export default function App() {
         );
         return;
       }
+      copiedFolderRef.current = null;
 
       const targets = resolveEditableSelectionTargets();
       if (targets.length === 0) return;
@@ -3830,9 +7023,10 @@ export default function App() {
         (l) => l.id === activeLayerIdRef.current
       );
       const defaultPasteLayer =
-        (activeLayerObj && isLayerEditable(activeLayerObj)
+        (activeLayerObj && isLayerEditable(activeLayerObj, board.layers)
           ? activeLayerObj
-          : board.layers.find((l) => isLayerEditable(l))) ?? board.layers[0];
+          : board.layers.find((l) => isLayerEditable(l, board.layers))) ??
+        board.layers[0];
       if (defaultPasteLayer) {
         pasteTargetLayerIdRef.current = defaultPasteLayer.id;
         setPasteTargetLayerId(defaultPasteLayer.id);
@@ -3892,23 +7086,47 @@ export default function App() {
 
       const preferredId = explicitLayerId ?? pasteTargetLayerIdRef.current;
       let targetLayer = board.layers.find((l) => l.id === preferredId);
-      if (!targetLayer) {
-        const activeLayerObj = board.layers.find(
-          (l) => l.id === activeLayerIdRef.current
-        );
+      const activeLayerObj = board.layers.find(
+        (l) => l.id === activeLayerIdRef.current
+      );
+
+      // If the active item is a folder (and user didn't pick another explicit raster layer),
+      // auto-create a child raster layer inside that folder and paste onto it.
+      if (
+        (!explicitLayerId &&
+          !pasteTargetManuallySetRef.current &&
+          activeLayerObj?.isFolder) ||
+        targetLayer?.isFolder
+      ) {
+        const folderTarget = targetLayer?.isFolder
+          ? targetLayer
+          : activeLayerObj!;
+        const autoCreated = createAutoChildLayerInFolder(folderTarget.id);
+        if (!autoCreated) return false;
+        targetLayer = autoCreated;
+      } else if (!targetLayer) {
         targetLayer =
-          (activeLayerObj && isLayerEditable(activeLayerObj)
+          (activeLayerObj && isLayerEditable(activeLayerObj, board.layers)
             ? activeLayerObj
-            : board.layers.find((l) => isLayerEditable(l))) ?? board.layers[0];
+            : board.layers.find((l) => isLayerEditable(l, board.layers))) ??
+          board.layers.find((l) => !l.isFolder) ??
+          board.layers[0];
       }
+      const latestBoard = activeBoardRef.current ?? board;
       if (!targetLayer) return false;
-      if (!targetLayer.visible) {
+      if (targetLayer.isFolder) {
+        const autoCreated = createAutoChildLayerInFolder(targetLayer.id);
+        if (!autoCreated) return false;
+        targetLayer = autoCreated;
+      }
+      const latestLayers = (activeBoardRef.current ?? latestBoard).layers;
+      if (!isLayerEffectivelyVisible(targetLayer, latestLayers)) {
         showToast(
           `${targetLayer.name} は非表示です（貼り付け先を変更してください）`
         );
         return false;
       }
-      if (targetLayer.locked) {
+      if (isLayerEffectivelyLocked(targetLayer, latestLayers)) {
         showToast(
           `${targetLayer.name} はロック中です（貼り付け先を変更してください）`
         );
@@ -3951,17 +7169,20 @@ export default function App() {
         // Place at viewport center (clamped onto page bounds in ShiroBook),
         // and non-destructively shrink ONLY when larger than the visible canvas/page.
         const book = activeBookRef.current;
-        if (book) {
-          const marginX = Math.min(book.pageWidth * 0.15, 64);
-          const marginY = Math.min(book.pageHeight * 0.15, 64);
+        const pageDims = book
+          ? resolvePageDimensions(book, activePageRef.current)
+          : null;
+        if (pageDims) {
+          const marginX = Math.min(pageDims.width * 0.15, 64);
+          const marginY = Math.min(pageDims.height * 0.15, 64);
           pasteCenterWorld = {
             x: Math.max(
               marginX,
-              Math.min(book.pageWidth - marginX, pasteCenterWorld.x)
+              Math.min(pageDims.width - marginX, pasteCenterWorld.x)
             ),
             y: Math.max(
               marginY,
-              Math.min(book.pageHeight - marginY, pasteCenterWorld.y)
+              Math.min(pageDims.height - marginY, pasteCenterWorld.y)
             ),
           };
         }
@@ -3976,11 +7197,11 @@ export default function App() {
         );
         const visWorldW = vw / Math.max(0.05, cam.zoom);
         const visWorldH = vh / Math.max(0.05, cam.zoom);
-        const maxFitW = book
-          ? Math.min(visWorldW * 0.82, book.pageWidth * 0.88)
+        const maxFitW = pageDims
+          ? Math.min(visWorldW * 0.82, pageDims.width * 0.88)
           : visWorldW * 0.82;
-        const maxFitH = book
-          ? Math.min(visWorldH * 0.82, book.pageHeight * 0.88)
+        const maxFitH = pageDims
+          ? Math.min(visWorldH * 0.82, pageDims.height * 0.88)
           : visWorldH * 0.82;
         const rawScale = Math.min(
           1,
@@ -4028,8 +7249,37 @@ export default function App() {
       );
       return true;
     },
-    [clearTransformHistory, commitActiveTransform, requestRender, showToast]
+    [
+      clearTransformHistory,
+      commitActiveTransform,
+      createAutoChildLayerInFolder,
+      requestRender,
+      showToast,
+    ]
   );
+
+  const tryPasteCopiedFolder = useCallback((): boolean => {
+    const copied = copiedFolderRef.current;
+    const board = activeBoardRef.current;
+    if (!copied || !board) return false;
+    if (copied.boardId !== board.id) {
+      copiedFolderRef.current = null;
+      return false;
+    }
+    const rasterClip = clipboardRef.current;
+    if (rasterClip && rasterClip.copiedAt > copied.copiedAt) {
+      return false;
+    }
+    const validRootIds = copied.rootIds.filter((rid) =>
+      board.layers.some((l) => l.id === rid)
+    );
+    if (validRootIds.length === 0) {
+      copiedFolderRef.current = null;
+      return false;
+    }
+    handleDuplicateLayer(validRootIds);
+    return true;
+  }, [handleDuplicateLayer]);
 
   const handlePasteFromOsClipboard = useCallback(async () => {
     const result = await readOsClipboardImageBlob();
@@ -4090,12 +7340,14 @@ export default function App() {
         const targetLayer = board.layers.find(
           (l) => l.id === nextItem.targetLayerId
         );
-        if (!targetLayer || !isLayerEditable(targetLayer)) {
+        if (!targetLayer || !isLayerEditable(targetLayer, board.layers)) {
           imageQueueRef.current.processed += 1;
           showToast(
-            targetLayer && !targetLayer.visible
-              ? `${targetLayer.name} は非表示のためスキップしました`
-              : `${targetLayer?.name ?? '指定レイヤー'} はロック中のためスキップしました`
+            targetLayer?.isFolder
+              ? `${targetLayer.name} はフォルダのためスキップしました`
+              : targetLayer && !isLayerEffectivelyVisible(targetLayer, board.layers)
+                ? `${targetLayer.name} は非表示のためスキップしました`
+                : `${targetLayer?.name ?? '指定レイヤー'} はロック中のためスキップしました`
           );
           continue;
         }
@@ -4124,7 +7376,7 @@ export default function App() {
         const freshLayer = currentBoard.layers.find(
           (l) => l.id === nextItem.targetLayerId
         );
-        if (!freshLayer || !isLayerEditable(freshLayer)) {
+        if (!freshLayer || !isLayerEditable(freshLayer, currentBoard.layers)) {
           imageQueueRef.current.processed += 1;
           continue;
         }
@@ -4327,19 +7579,29 @@ export default function App() {
         return;
       }
 
+      let effectiveTargetLayerId = targetLayerId;
       const targetLayer = board.layers.find((l) => l.id === targetLayerId);
       if (!targetLayer) return;
-      if (!targetLayer.visible) {
+      if (targetLayer.isFolder) {
+        const autoCreated = createAutoChildLayerInFolder(targetLayer.id);
+        if (!autoCreated) return;
+        effectiveTargetLayerId = autoCreated.id;
         showToast(
-          `${targetLayer.name} は非表示です（表示ONで画像を挿入できます）`
+          `フォルダ「${targetLayer.name}」内に「${autoCreated.name}」を作成しました`
         );
-        return;
-      }
-      if (targetLayer.locked) {
-        showToast(
-          `${targetLayer.name} はロック中です（ロック解除で画像を挿入できます）`
-        );
-        return;
+      } else {
+        if (!isLayerEffectivelyVisible(targetLayer, board.layers)) {
+          showToast(
+            `${targetLayer.name} は非表示です（表示ONで画像を挿入できます）`
+          );
+          return;
+        }
+        if (isLayerEffectivelyLocked(targetLayer, board.layers)) {
+          showToast(
+            `${targetLayer.name} はロック中です（ロック解除で画像を挿入できます）`
+          );
+          return;
+        }
       }
 
       if (skippedCount > 0) {
@@ -4357,7 +7619,7 @@ export default function App() {
         }
         return {
           file,
-          targetLayerId,
+          targetLayerId: effectiveTargetLayerId,
           dropWorld: itemDropWorld,
         };
       });
@@ -4393,7 +7655,12 @@ export default function App() {
       };
       void startNextQueuedImage(nextGen);
     },
-    [commitActiveTransform, showToast, startNextQueuedImage]
+    [
+      commitActiveTransform,
+      createAutoChildLayerInFolder,
+      showToast,
+      startNextQueuedImage,
+    ]
   );
 
   const handleRequestInsertImage = useCallback(
@@ -4402,13 +7669,19 @@ export default function App() {
       if (!board) return;
       const targetLayer = board.layers.find((l) => l.id === layerId);
       if (!targetLayer) return;
-      if (!targetLayer.visible) {
+      if (targetLayer.isFolder && board.layers.length >= effectiveMaxLayers) {
+        showToast(
+          `レイヤーは最大 ${effectiveMaxLayers} 枚までのためフォルダ内に画像レイヤーを追加できません`
+        );
+        return;
+      }
+      if (!isLayerEffectivelyVisible(targetLayer, board.layers)) {
         showToast(
           `${targetLayer.name} は非表示です（表示ONで画像を挿入できます）`
         );
         return;
       }
-      if (targetLayer.locked) {
+      if (isLayerEffectivelyLocked(targetLayer, board.layers)) {
         showToast(
           `${targetLayer.name} はロック中です（ロック解除で画像を挿入できます）`
         );
@@ -4421,7 +7694,7 @@ export default function App() {
         input.click();
       }
     },
-    [showToast]
+    [effectiveMaxLayers, showToast]
   );
 
   const handleImageFileInputChange = useCallback(
@@ -4502,6 +7775,19 @@ export default function App() {
       setIsCanvasDragOver(false);
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
+
+      const fileList = Array.from(files);
+      const psdFile = fileList.find((f) => /\.psd$/i.test(f.name));
+      if (psdFile) {
+        void handleImportPsdFile(psdFile);
+        return;
+      }
+      const shirobookFile = fileList.find((f) => /\.shirobook$/i.test(f.name));
+      if (shirobookFile) {
+        void handleImportBookArchive(shirobookFile);
+        return;
+      }
+
       const dropWorld = screenToWorld(
         e.clientX,
         e.clientY,
@@ -4511,7 +7797,12 @@ export default function App() {
       );
       enqueueImageFiles(files, activeLayerIdRef.current, dropWorld);
     },
-    [enqueueImageFiles, isFileDragEvent]
+    [
+      enqueueImageFiles,
+      handleImportBookArchive,
+      handleImportPsdFile,
+      isFileDragEvent,
+    ]
   );
 
   useEffect(() => {
@@ -4606,11 +7897,32 @@ export default function App() {
       const engine = engineRef.current;
       if (!session || !engine) return;
       pushTransformHistory(captureTransformSnapshot());
-      const nextTransform: SelectionTransform = {
-        ...session.transform,
-        flipX: axis === 'x' ? !session.transform.flipX : session.transform.flipX,
-        flipY: axis === 'y' ? !session.transform.flipY : session.transform.flipY,
-      };
+      const pc = session.transform.perspectiveCorners;
+      const nextTransform: SelectionTransform = pc
+        ? {
+            ...session.transform,
+            perspectiveCorners:
+              axis === 'x'
+                ? {
+                    nw: {...pc.ne},
+                    ne: {...pc.nw},
+                    se: {...pc.sw},
+                    sw: {...pc.se},
+                  }
+                : {
+                    nw: {...pc.sw},
+                    ne: {...pc.se},
+                    se: {...pc.ne},
+                    sw: {...pc.nw},
+                  },
+          }
+        : {
+            ...session.transform,
+            flipX:
+              axis === 'x' ? !session.transform.flipX : session.transform.flipX,
+            flipY:
+              axis === 'y' ? !session.transform.flipY : session.transform.flipY,
+          };
       const nextSession: ActiveTransformSession = {
         ...session,
         transform: nextTransform,
@@ -4622,6 +7934,43 @@ export default function App() {
     },
     [captureTransformSnapshot, pushTransformHistory, requestRender]
   );
+
+  const handleTogglePerspectiveMode = useCallback(() => {
+    const session = transformSessionRef.current;
+    const engine = engineRef.current;
+    if (!session || !engine) return;
+    pushTransformHistory(captureTransformSnapshot());
+    const cur = session.transform;
+    const nextTransform: SelectionTransform = cur.perspectiveCorners
+      ? {
+          ...cur,
+          centerX:
+            (cur.perspectiveCorners.nw.x +
+              cur.perspectiveCorners.ne.x +
+              cur.perspectiveCorners.se.x +
+              cur.perspectiveCorners.sw.x) *
+            0.25,
+          centerY:
+            (cur.perspectiveCorners.nw.y +
+              cur.perspectiveCorners.ne.y +
+              cur.perspectiveCorners.se.y +
+              cur.perspectiveCorners.sw.y) *
+            0.25,
+          perspectiveCorners: null,
+        }
+      : {
+          ...cur,
+          perspectiveCorners: getAffineWorldCorners(session.sourceBounds, cur),
+        };
+    const nextSession: ActiveTransformSession = {
+      ...session,
+      transform: nextTransform,
+    };
+    transformSessionRef.current = nextSession;
+    setTransformSession(nextSession);
+    engine.updateSelectionTransform(nextTransform);
+    requestRender();
+  }, [captureTransformSnapshot, pushTransformHistory, requestRender]);
 
   const handleResetTransform = useCallback(() => {
     const session = transformSessionRef.current;
@@ -4637,6 +7986,7 @@ export default function App() {
     }
     const cur = session.transform;
     const unchanged =
+      !cur.perspectiveCorners &&
       Math.abs(cur.centerX - identity.centerX) < 1e-4 &&
       Math.abs(cur.centerY - identity.centerY) < 1e-4 &&
       Math.abs(cur.scaleX - identity.scaleX) < 1e-4 &&
@@ -4656,7 +8006,7 @@ export default function App() {
     requestRender();
   }, [captureTransformSnapshot, pushTransformHistory, requestRender]);
 
-  // Interactive Transform Gizmo Drag (window-level tracking for smooth corner/edge/rotate/move)
+  // Interactive Transform Gizmo Drag (window-level tracking for smooth corner/edge/rotate/move + 4-corner perspective)
   const handleStartTransformHandle = useCallback(
     (
       handle: TransformHandleId,
@@ -4668,8 +8018,28 @@ export default function App() {
       const session = explicitSession ?? transformSessionRef.current;
       if (!session) return;
 
+      const initPc = session.transform.perspectiveCorners;
+      const clonedInitPc = initPc
+        ? {
+            nw: {...initPc.nw},
+            ne: {...initPc.ne},
+            se: {...initPc.se},
+            sw: {...initPc.sw},
+          }
+        : null;
+
       const beforeDragSnap = {
-        transform: {...session.transform},
+        transform: {
+          ...session.transform,
+          perspectiveCorners: clonedInitPc
+            ? {
+                nw: {...clonedInitPc.nw},
+                ne: {...clonedInitPc.ne},
+                se: {...clonedInitPc.se},
+                sw: {...clonedInitPc.sw},
+              }
+            : null,
+        },
         trimSpec:
           session.mode === 'image' && activeImageSourceRef.current
             ? {...activeImageSourceRef.current.trimSpec}
@@ -4685,7 +8055,10 @@ export default function App() {
         viewportRef.current.vh,
         cameraRef.current
       );
-      const initialTransform: SelectionTransform = {...session.transform};
+      const initialTransform: SelectionTransform = {
+        ...session.transform,
+        perspectiveCorners: clonedInitPc,
+      };
       const originHalfW = Math.max(
         1,
         (session.sourceBounds.maxX - session.sourceBounds.minX) * 0.5
@@ -4718,7 +8091,48 @@ export default function App() {
 
         let nextTransform: SelectionTransform = {...initialTransform};
 
-        if (handle === 'move') {
+        if (initialTransform.perspectiveCorners) {
+          const baseQuad = initialTransform.perspectiveCorners;
+          const dx = curWorld.x - startWorld.x;
+          const dy = curWorld.y - startWorld.y;
+
+          if (handle === 'move') {
+            nextTransform.perspectiveCorners = {
+              nw: {x: baseQuad.nw.x + dx, y: baseQuad.nw.y + dy},
+              ne: {x: baseQuad.ne.x + dx, y: baseQuad.ne.y + dy},
+              se: {x: baseQuad.se.x + dx, y: baseQuad.se.y + dy},
+              sw: {x: baseQuad.sw.x + dx, y: baseQuad.sw.y + dy},
+            };
+            nextTransform.centerX = initialTransform.centerX + dx;
+            nextTransform.centerY = initialTransform.centerY + dy;
+          } else if (
+            handle === 'nw' ||
+            handle === 'ne' ||
+            handle === 'se' ||
+            handle === 'sw'
+          ) {
+            const nextQuad = {
+              nw: {...baseQuad.nw},
+              ne: {...baseQuad.ne},
+              se: {...baseQuad.se},
+              sw: {...baseQuad.sw},
+            };
+            nextQuad[handle] = {
+              x: baseQuad[handle].x + dx,
+              y: baseQuad[handle].y + dy,
+            };
+            nextTransform.perspectiveCorners = nextQuad;
+            nextTransform.centerX =
+              (nextQuad.nw.x + nextQuad.ne.x + nextQuad.se.x + nextQuad.sw.x) *
+              0.25;
+            nextTransform.centerY =
+              (nextQuad.nw.y + nextQuad.ne.y + nextQuad.se.y + nextQuad.sw.y) *
+              0.25;
+          }
+          if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
+            didMutateTransform = true;
+          }
+        } else if (handle === 'move') {
           nextTransform.centerX =
             initialTransform.centerX + (curWorld.x - startWorld.x);
           nextTransform.centerY =
@@ -4848,6 +8262,109 @@ export default function App() {
     [pushTransformHistory, requestRender]
   );
 
+  // Place rendered horizontal/vertical text as a floating transform session
+  const handlePlaceTextCanvas = useCallback(
+    (
+      canvas: HTMLCanvasElement,
+      logicalWidth: number,
+      logicalHeight: number,
+      _label: string
+    ) => {
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return;
+
+      if (activeGradientDraftRef.current) {
+        commitActiveGradientDraft(true);
+      }
+      if (transformSessionRef.current) {
+        commitActiveTransform();
+      }
+
+      let targetLayer = board.layers.find((l) => l.id === activeLayerIdRef.current);
+      if (!targetLayer || !isLayerEditable(targetLayer, board.layers)) {
+        targetLayer = board.layers.find((l) => isLayerEditable(l, board.layers));
+      }
+      if (!targetLayer) {
+        showToast('描画可能なレイヤーがありません（ロック・非表示を解除してください）');
+        return;
+      }
+
+      const cam = cameraRef.current;
+      const {vw, vh} = viewportRef.current;
+      const maxFitW = (vw * 0.72) / Math.max(0.05, cam.zoom);
+      const maxFitH = (vh * 0.72) / Math.max(0.05, cam.zoom);
+      const fitScale = Math.min(
+        1,
+        maxFitW / Math.max(1, logicalWidth),
+        maxFitH / Math.max(1, logicalHeight)
+      );
+      const worldWidth = Math.max(24, logicalWidth * fitScale);
+      const worldHeight = Math.max(24, logicalHeight * fitScale);
+      const centerWorld: Point2D = {x: cam.x, y: cam.y};
+      const initialRotation = normalizeAngleRad(-cam.rotation);
+
+      const started = engine.beginImageInsertTransform(
+        targetLayer.id,
+        canvas,
+        worldWidth,
+        worldHeight,
+        centerWorld,
+        initialRotation
+      );
+      if (!started) {
+        showToast('テキストの配置を開始できませんでした');
+        return;
+      }
+
+      activeLayerIdRef.current = targetLayer.id;
+      setActiveLayerId(targetLayer.id);
+      setActivePopover(null);
+      setShowTextInsertModal(false);
+
+      activeSelectionRef.current = started.baseRegion;
+      setActiveSelection(started.baseRegion);
+
+      activeImageSourceRef.current = null;
+      setActiveImageSource(null);
+      setShowImageTrimModal(false);
+
+      const session: ActiveTransformSession = {
+        targetLayerIds: started.layerIds,
+        sourceBounds: started.sourceBounds,
+        originCenter: started.originCenter,
+        initialCenter: {...centerWorld},
+        initialRotation,
+        transform: started.transform,
+        mode: 'image',
+      };
+      clearTransformHistory();
+      transformSessionRef.current = session;
+      setTransformSession(session);
+      requestRender();
+      showToast(
+        `${targetLayer.name}へテキストを仮配置（移動・回転・自由変形後に「確定」）`
+      );
+    },
+    [
+      clearTransformHistory,
+      commitActiveGradientDraft,
+      commitActiveTransform,
+      requestRender,
+      showToast,
+    ]
+  );
+
+  // Pick color directly from the Reference Image floating window
+  const handlePickReferenceColor = useCallback(
+    (hex: string) => {
+      setBrushSettings((prev) => ({...prev, color: hex}));
+      recordRecentColor(hex);
+      showToast(`参考画像から色を取得 ${hex.toUpperCase()}`, hex);
+    },
+    [recordRecentColor, showToast]
+  );
+
   const handleChangeBackgroundColor = useCallback(
     (color: string) => {
       const prevBoard = activeBoardRef.current;
@@ -4861,6 +8378,7 @@ export default function App() {
       activeBoardRef.current = updatedBoard;
       setActiveBoard(updatedBoard);
       scheduleBoardSave(updatedBoard, true);
+      scheduleTimelapseCommitCapture(updatedBoard.id);
 
       const curBook = activeBookRef.current;
       if (curBook && curBook.defaultBackgroundColor !== color) {
@@ -4879,7 +8397,7 @@ export default function App() {
 
       requestRender();
     },
-    [requestRender, scheduleBoardSave]
+    [requestRender, scheduleBoardSave, scheduleTimelapseCommitCapture]
   );
 
   const handleUpdateBoardGrid = useCallback(
@@ -5104,10 +8622,13 @@ export default function App() {
             : {}),
         }));
       }
-      if (tool === 'hand') {
-        setActivePopover(null);
-      } else if (keepPopoverOpen) {
+      if (isMoveSlotTool(tool)) {
+        setLastMoveSlotTool(tool);
+      }
+      if (keepPopoverOpen) {
         setActivePopover('tool');
+      } else if (tool === 'hand') {
+        setActivePopover(null);
       } else {
         setActivePopover((prev) => {
           if (prev !== null) {
@@ -5636,6 +9157,8 @@ export default function App() {
         return;
       }
 
+      recordRecentColor(picked);
+
       if (preserveActiveTool) {
         setBrushSettings((prev) => ({
           ...prev,
@@ -5901,11 +9424,148 @@ export default function App() {
           };
           saveToolProfilesToStorage(toolProfilesRef.current);
         }
+        if (
+          partial.fillTolerance !== undefined ||
+          partial.fillGapClose !== undefined ||
+          partial.fillExpand !== undefined
+        ) {
+          saveFillSettingsToStorage({
+            fillTolerance: next.fillTolerance,
+            fillGapClose: next.fillGapClose,
+            fillExpand: next.fillExpand,
+          });
+        }
         return next;
       });
     },
     []
   );
+
+  // Reset current built-in tool's parameters back to defaults while preserving drawing color
+  const handleResetCurrentToolToDefault = useCallback(() => {
+    const currentTool = activeToolRef.current;
+    const defaults = createDefaultToolBrushProfiles();
+
+    if (currentTool === 'fill') {
+      const resetFill: PersistedFillSettings = {
+        fillTolerance: 28,
+        fillGapClose: 0,
+        fillExpand: 1,
+      };
+      saveFillSettingsToStorage(resetFill);
+      setBrushSettings((prev) => {
+        const next: BrushSettings = {
+          ...prev,
+          fillMode: 'bucket',
+          fillTolerance: resetFill.fillTolerance,
+          fillGapClose: resetFill.fillGapClose,
+          fillExpand: resetFill.fillExpand,
+          opacity: 1,
+        };
+        brushSettingsRef.current = next;
+        return next;
+      });
+      showToast('塗りつぶし設定を初期値に戻しました');
+      return;
+    }
+
+    if (currentTool === 'eyedropper') {
+      setBrushSettings((prev) => {
+        const next: BrushSettings = {
+          ...prev,
+          eyedropperSource: 'all',
+        };
+        brushSettingsRef.current = next;
+        return next;
+      });
+      showToast('スポイト設定を初期値に戻しました');
+      return;
+    }
+
+    if (currentTool === 'select') {
+      setBrushSettings((prev) => {
+        const next: BrushSettings = {
+          ...prev,
+          selectionShape: 'lasso',
+        };
+        brushSettingsRef.current = next;
+        return next;
+      });
+      showToast('選択設定を初期値に戻しました');
+      return;
+    }
+
+    if (currentTool === 'gradient') {
+      setGradientSettings((prev) => {
+        const next: GradientSettings = {
+          ...prev,
+          shape: 'linear',
+          opacity: 1,
+          scope: 'area',
+          regionReference: 'all',
+          regionTolerance: 28,
+          angleSnap15: false,
+        };
+        gradientSettingsRef.current = next;
+        return next;
+      });
+      showToast('グラデーション設定を初期値に戻しました');
+      return;
+    }
+
+    const profileKey = getBrushProfileKey(
+      currentTool,
+      brushSettingsRef.current.penVariant
+    );
+    if (!profileKey) return;
+    const defProf = defaults[profileKey];
+    toolProfilesRef.current = {
+      ...toolProfilesRef.current,
+      [profileKey]: {...defProf},
+    };
+    saveToolProfilesToStorage(toolProfilesRef.current);
+
+    setBrushSettings((prev) => {
+      const next: BrushSettings = {
+        ...prev,
+        // Strictly preserve current drawing color
+        size: defProf.size,
+        opacity: defProf.opacity,
+        smoothing: defProf.smoothing,
+        pressureEnabled: defProf.pressureEnabled,
+        pressureSizeEnabled: defProf.pressureSizeEnabled,
+        pressureMinSize: defProf.pressureMinSize,
+        pressureOpacityEnabled: defProf.pressureOpacityEnabled,
+        pressureMinOpacity: defProf.pressureMinOpacity,
+        taperEnabled: defProf.taperEnabled,
+        taperStrength: defProf.taperStrength,
+        ...(profileKey === 'pen-pencil'
+          ? {
+              pencilHardness: defProf.pencilHardness ?? 'HB',
+              pencilGrain: defProf.pencilGrain ?? 0.55,
+              pencilTiltEnabled: defProf.pencilTiltEnabled ?? true,
+            }
+          : {}),
+        ...(profileKey === 'oil'
+          ? {
+              oilMix: 0.58,
+              oilLoad: 0.72,
+            }
+          : {}),
+        ...(profileKey === 'spray'
+          ? {
+              airbrushMode: defProf.airbrushMode ?? 'paint',
+              airbrushHardness: defProf.airbrushHardness ?? 0.15,
+              airbrushGrain: defProf.airbrushGrain ?? 0,
+              airbrushBlurStrength: defProf.airbrushBlurStrength ?? 0.55,
+            }
+          : {}),
+      };
+      brushSettingsRef.current = next;
+      return next;
+    });
+    showToast('ブラシ設定を初期値に戻しました');
+  }, [showToast]);
 
   const handleStepBrushSize = useCallback(
     (direction: -1 | 1) => {
@@ -6004,11 +9664,18 @@ export default function App() {
     const engine = engineRef.current;
     if (!board || !engine) return;
     const activeLayer = board.layers.find((l) => l.id === activeLayerIdRef.current);
-    if (activeLayer && !activeLayer.visible) {
+    if (!activeLayer) return;
+    if (activeLayer.isFolder) {
+      showToast(
+        'フォルダには直接描画できません（中のレイヤーを選択してください）'
+      );
+      return;
+    }
+    if (!isLayerEffectivelyVisible(activeLayer, board.layers)) {
       showToast('選択中のレイヤーは非表示です');
       return;
     }
-    if (activeLayer?.locked) {
+    if (isLayerEffectivelyLocked(activeLayer, board.layers)) {
       showToast(`${activeLayer.name} はロック中です`);
       return;
     }
@@ -6028,20 +9695,25 @@ export default function App() {
       brushSettingsRef.current.color,
       brushSettingsRef.current.opacity
     );
+    recordRecentColor(brushSettingsRef.current.color);
     requestRender();
     showToast('表示範囲を塗りつぶしました');
-  }, [requestRender, showToast]);
+  }, [recordRecentColor, requestRender, showToast]);
 
   // Camera HUD helpers
   const updateCamera = useCallback(
     (next: CameraState) => {
       let resolved = next;
       if (activeBookRef.current) {
+        const dims = resolvePageDimensions(
+          activeBookRef.current,
+          activePageRef.current
+        );
         resolved = clampCameraToPageBounds(
           next,
           {
-            width: activeBookRef.current.pageWidth,
-            height: activeBookRef.current.pageHeight,
+            width: dims.width,
+            height: dims.height,
           },
           viewportRef.current.vw,
           viewportRef.current.vh
@@ -6052,6 +9724,18 @@ export default function App() {
       requestRender();
     },
     [requestRender]
+  );
+
+  const handlePanCameraToWorld = useCallback(
+    (worldX: number, worldY: number) => {
+      const cur = cameraRef.current;
+      updateCamera({
+        ...cur,
+        x: worldX,
+        y: worldY,
+      });
+    },
+    [updateCamera]
   );
 
   const handleZoomStep = useCallback(
@@ -6068,12 +9752,194 @@ export default function App() {
   const handleRotateStep = useCallback(
     (deltaDeg: number) => {
       const cur = cameraRef.current;
+      const flipSign = cur.flipHorizontal ? -1 : 1;
       updateCamera({
         ...cur,
-        rotation: normalizeAngleRad(cur.rotation + degToRad(deltaDeg)),
+        rotation: normalizeAngleRad(cur.rotation + flipSign * degToRad(deltaDeg)),
       });
     },
     [updateCamera]
+  );
+
+  const handleToggleFlipHorizontal = useCallback(() => {
+    const cur = cameraRef.current;
+    const nextFlipped = !cur.flipHorizontal;
+    updateCamera({
+      ...cur,
+      flipHorizontal: nextFlipped,
+    });
+    showToast(
+      nextFlipped ? '左右反転プレビュー ON' : '左右反転プレビュー OFF'
+    );
+  }, [showToast, updateCamera]);
+
+  const handleFlipCanvasDataHorizontal = useCallback(() => {
+    const board = activeBoardRef.current;
+    const engine = engineRef.current;
+    if (!board || !engine) return;
+    if (transformSessionRef.current) {
+      commitActiveTransform(true);
+    }
+    if (activeGradientDraftRef.current) {
+      commitActiveGradientDraft(true);
+    }
+    const targetIds = board.layers
+      .filter((l) => !l.isFolder && !isLayerEffectivelyLocked(l, board.layers))
+      .map((l) => l.id);
+    if (targetIds.length === 0) {
+      showToast('左右反転できるロック解除済みレイヤーがありません');
+      return;
+    }
+    const canvasWidth = activeBookRef.current
+      ? resolvePageDimensions(activeBookRef.current, activePageRef.current).width
+      : Math.max(1, Math.round(viewportRef.current.vw));
+    const flipped = engine.flipLayersHorizontalWithHistory(
+      targetIds,
+      canvasWidth
+    );
+    if (!flipped) {
+      showToast('反転対象の描画がありません');
+      return;
+    }
+    setLayerThumbVersion((v) => v + 1);
+    scheduleTimelapseCommitCapture(board.id);
+    requestRender();
+    showToast('キャンバス全体の描画データを左右反転しました');
+  }, [
+    commitActiveGradientDraft,
+    commitActiveTransform,
+    requestRender,
+    scheduleTimelapseCommitCapture,
+    showToast,
+  ]);
+
+  const handleFlipLayerDataHorizontal = useCallback(() => {
+    const board = activeBoardRef.current;
+    const engine = engineRef.current;
+    if (!board || !engine) return;
+    if (transformSessionRef.current) {
+      commitActiveTransform(true);
+    }
+    if (activeGradientDraftRef.current) {
+      commitActiveGradientDraft(true);
+    }
+    const selIds =
+      selectedLayerIdsRef.current.length > 0
+        ? selectedLayerIdsRef.current
+        : [activeLayerIdRef.current];
+    const expanded = collectSelectedSubtreeIds(selIds, board.layers);
+    const targetIds = board.layers
+      .filter(
+        (l) =>
+          expanded.has(l.id) &&
+          !l.isFolder &&
+          !isLayerEffectivelyLocked(l, board.layers)
+      )
+      .map((l) => l.id);
+    if (targetIds.length === 0) {
+      showToast('左右反転できるロック解除済みレイヤーがありません');
+      return;
+    }
+    const canvasWidth = activeBookRef.current
+      ? resolvePageDimensions(activeBookRef.current, activePageRef.current).width
+      : Math.max(1, Math.round(viewportRef.current.vw));
+    const flipped = engine.flipLayersHorizontalWithHistory(
+      targetIds,
+      canvasWidth
+    );
+    if (!flipped) {
+      showToast('選択レイヤーに反転対象の描画がありません');
+      return;
+    }
+    setLayerThumbVersion((v) => v + 1);
+    scheduleTimelapseCommitCapture(board.id);
+    requestRender();
+    showToast(
+      targetIds.length > 1
+        ? `${targetIds.length}枚のレイヤーを左右反転しました`
+        : '選択レイヤーの描画データを左右反転しました'
+    );
+  }, [
+    commitActiveGradientDraft,
+    commitActiveTransform,
+    requestRender,
+    scheduleTimelapseCommitCapture,
+    showToast,
+  ]);
+
+  const performAutoSelectLayerAtWorld = useCallback(
+    (
+      worldX: number,
+      worldY: number,
+      options?: {quiet?: boolean}
+    ): LayerId | null => {
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return null;
+      const pickedId = engine.pickTopVisibleLayerAtWorld(
+        worldX,
+        worldY,
+        board.layers,
+        4
+      );
+      if (!pickedId) {
+        if (!options?.quiet) {
+          showToast('タッチ位置に描画のある可視レイヤーが見つかりません');
+        }
+        return null;
+      }
+      const pickedLayer = board.layers.find((l) => l.id === pickedId);
+      if (!pickedLayer) return null;
+
+      let resolvedId = pickedLayer.id;
+      let resolvedName = pickedLayer.name;
+      if (
+        moveLayerSettingsRef.current.selectParentFolder &&
+        pickedLayer.parentFolderId
+      ) {
+        const parentFolder = board.layers.find(
+          (l) => l.id === pickedLayer.parentFolderId && l.isFolder
+        );
+        if (parentFolder) {
+          resolvedId = parentFolder.id;
+          resolvedName = parentFolder.name;
+        }
+      }
+
+      handleSelectLayer(resolvedId, 'single');
+      if (!options?.quiet) {
+        showToast(`選択: ${resolvedName}`);
+      }
+      return resolvedId;
+    },
+    [handleSelectLayer, showToast]
+  );
+
+  const nudgeSelectedLayersByKey = useCallback(
+    (dx: number, dy: number) => {
+      const board = activeBoardRef.current;
+      const engine = engineRef.current;
+      if (!board || !engine) return;
+      const selIds =
+        selectedLayerIdsRef.current.length > 0
+          ? selectedLayerIdsRef.current
+          : [activeLayerIdRef.current];
+      const targets = collectEditableRasterLayerIdsFromSelection(
+        selIds,
+        board.layers
+      );
+      if (targets.length === 0) {
+        showToast('移動できる表示中・ロック解除済みのレイヤーがありません');
+        return;
+      }
+      const moved = engine.translateLayersWithHistory(targets, dx, dy);
+      if (!moved) return;
+      setLayerThumbVersion((v) => v + 1);
+      scheduleTimelapseCommitCapture(board.id);
+      requestRender();
+      flashLayerMoveHud(dx, dy, targets.length, dx !== 0 && dy === 0 ? 'x' : dy !== 0 && dx === 0 ? 'y' : null);
+    },
+    [flashLayerMoveHud, requestRender, scheduleTimelapseCommitCapture, showToast]
   );
 
   const handleResetRotation = useCallback(() => {
@@ -6091,7 +9957,12 @@ export default function App() {
         Math.round(canvasRef.current?.clientHeight || viewportRef.current.vh)
       );
       updateCamera(
-        computeBookFitCamera(activeBookRef.current, liveVw, liveVh)
+        computeBookFitCamera(
+          activeBookRef.current,
+          liveVw,
+          liveVh,
+          activePageRef.current
+        )
       );
       return;
     }
@@ -6125,7 +9996,7 @@ export default function App() {
       // Preserve non-structural attributes (visibility/lock/opacity/name) for layers that
       // stayed alive, while restoring full metadata for layers revived from deletion/merge.
       const currentById = new Map(board.layers.map((l) => [l.id, l]));
-      const nextLayers = reindexLayers(
+      const nextLayers = canonicalizeLayerTreeOrder(
         restored.layers.map((snapLayer) => {
           const live = currentById.get(snapLayer.id);
           if (!live) {
@@ -6137,6 +10008,11 @@ export default function App() {
             visible: live.visible,
             locked: live.locked,
             opacity: live.opacity,
+            blendMode: live.blendMode,
+            clipToBelow: live.clipToBelow,
+            alphaLock: live.alphaLock,
+            folderExpanded: live.folderExpanded,
+            colorTag: live.colorTag,
           };
         })
       );
@@ -6162,8 +10038,10 @@ export default function App() {
       if (!nextLayers.some((l) => l.id === pasteTargetLayerIdRef.current)) {
         pasteTargetManuallySetRef.current = false;
         const nextPaste =
-          nextLayers.find((l) => l.id === nextActiveLayerId && isLayerEditable(l)) ??
-          nextLayers.find((l) => isLayerEditable(l)) ??
+          nextLayers.find(
+            (l) => l.id === nextActiveLayerId && isLayerEditable(l, nextLayers)
+          ) ??
+          nextLayers.find((l) => isLayerEditable(l, nextLayers)) ??
           nextLayers[0];
         pasteTargetLayerIdRef.current = nextPaste.id;
         setPasteTargetLayerId(nextPaste.id);
@@ -6193,6 +10071,7 @@ export default function App() {
         );
       }
 
+      engineRef.current?.syncLayerMetadata(nextLayers);
       engineRef.current?.invalidateCompositeCache();
       if (deferPersist) {
         historyRepeatRef.current.didLayerChangeDuringRepeat = true;
@@ -6313,12 +10192,6 @@ export default function App() {
       state.didStepDuringRepeat = false;
       state.didLayerChangeDuringRepeat = false;
 
-      const getNextIntervalMs = (steps: number): number => {
-        if (steps <= 4) return 115;
-        if (steps <= 12) return 75;
-        return 45;
-      };
-
       const scheduleTick = (delayMs: number) => {
         historyRepeatRef.current.timerId = window.setTimeout(() => {
           const cur = historyRepeatRef.current;
@@ -6334,12 +10207,12 @@ export default function App() {
             stopHistoryRepeat();
             return;
           }
-          scheduleTick(getNextIntervalMs(cur.stepsExecuted));
+          scheduleTick(80);
         }, delayMs);
       };
 
-      // Initial hold delay separates crisp single-tap from intentional continuous hold
-      scheduleTick(360);
+      // Initial 320ms hold delay, then smooth 80ms continuous Undo/Redo interval
+      scheduleTick(320);
     },
     [hasMoreHistoryStep, runHistoryStep, stopHistoryRepeat]
   );
@@ -6437,35 +10310,37 @@ export default function App() {
         return;
       }
 
-      // 2) History (app-managed progressive auto-repeat works consistently across macOS/iPadOS/Windows)
-      const isRedoShortcut =
-        matchesKeyBinding(e, map.redo) ||
-        ((e.metaKey || e.ctrlKey) && e.code === 'KeyY' && !e.shiftKey);
-      if (isRedoShortcut) {
-        e.preventDefault();
-        const rep = historyRepeatRef.current;
-        if (
-          rep.source === 'keyboard' &&
-          rep.direction === 'redo' &&
-          (e.repeat || rep.keyCode === e.code)
-        ) {
+      // 2) History (app-managed auto-repeat: 320ms initial delay, 80ms interval; skipped while modals are open)
+      if (!isOverlayBlockingRef.current) {
+        const isRedoShortcut =
+          matchesKeyBinding(e, map.redo) ||
+          ((e.metaKey || e.ctrlKey) && e.code === 'KeyY' && !e.shiftKey);
+        if (isRedoShortcut) {
+          e.preventDefault();
+          const rep = historyRepeatRef.current;
+          if (
+            rep.source === 'keyboard' &&
+            rep.direction === 'redo' &&
+            (e.repeat || rep.keyCode === e.code)
+          ) {
+            return;
+          }
+          startHistoryRepeat('redo', 'keyboard', e.code);
           return;
         }
-        startHistoryRepeat('redo', 'keyboard', e.code);
-        return;
-      }
-      if (matchesKeyBinding(e, map.undo)) {
-        e.preventDefault();
-        const rep = historyRepeatRef.current;
-        if (
-          rep.source === 'keyboard' &&
-          rep.direction === 'undo' &&
-          (e.repeat || rep.keyCode === e.code)
-        ) {
+        if (matchesKeyBinding(e, map.undo)) {
+          e.preventDefault();
+          const rep = historyRepeatRef.current;
+          if (
+            rep.source === 'keyboard' &&
+            rep.direction === 'undo' &&
+            (e.repeat || rep.keyCode === e.code)
+          ) {
+            return;
+          }
+          startHistoryRepeat('undo', 'keyboard', e.code);
           return;
         }
-        startHistoryRepeat('undo', 'keyboard', e.code);
-        return;
       }
 
       if (
@@ -6473,6 +10348,30 @@ export default function App() {
         !isModifierKeyCode(e.code)
       ) {
         stopHistoryRepeat();
+      }
+
+      // 2b) Layer Move tool arrow-key nudging (1px / Shift+Arrow 10px, supports smooth key repeat)
+      if (
+        !isOverlayBlockingRef.current &&
+        activeToolRef.current === 'moveLayer' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !transformSessionRef.current &&
+        !layerAdjustmentStateRef.current &&
+        (e.code === 'ArrowLeft' ||
+          e.code === 'ArrowRight' ||
+          e.code === 'ArrowUp' ||
+          e.code === 'ArrowDown')
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx =
+          e.code === 'ArrowLeft' ? -step : e.code === 'ArrowRight' ? step : 0;
+        const dy =
+          e.code === 'ArrowUp' ? -step : e.code === 'ArrowDown' ? step : 0;
+        nudgeSelectedLayersByKey(dx, dy);
+        return;
       }
 
       // 3) Brush sizing (allow smooth repeat while holding key)
@@ -6538,8 +10437,52 @@ export default function App() {
         setActivePopover((prev) => (prev === 'layers' ? null : 'layers'));
         return;
       }
+      if (matchesKeyBinding(e, map.toggleColorWindow)) {
+        e.preventDefault();
+        setIsColorWindowOpen((v) => !v);
+        return;
+      }
+      if (matchesKeyBinding(e, map.toggleNavigator)) {
+        e.preventDefault();
+        setIsNavigatorOpen((v) => !v);
+        return;
+      }
+      if (matchesKeyBinding(e, map.toggleReferenceWindow)) {
+        e.preventDefault();
+        setIsReferenceWindowOpen((v) => !v);
+        return;
+      }
+      if (matchesKeyBinding(e, map.openPageOverview)) {
+        e.preventDefault();
+        if (activeBoardRef.current) {
+          persistBoardMetadata(activeBoardRef.current, true);
+        }
+        setShowPageOverview(true);
+        return;
+      }
+      if (matchesKeyBinding(e, map.openTextInsert)) {
+        e.preventDefault();
+        setActivePopover(null);
+        setShowTextInsertModal(true);
+        return;
+      }
+      if (matchesKeyBinding(e, map.openTimelapseModal)) {
+        e.preventDefault();
+        if (activeGradientDraftRef.current) {
+          commitActiveGradientDraft(true);
+        }
+        void flushTimelapseQueue().then(() => {
+          setShowTimelapseModal(true);
+        });
+        return;
+      }
 
-      // Gradient, Selection & Transform quick keys (Enter / Escape / Delete / Backspace)
+      // Layer Adjustment, Gradient, Selection & Transform quick keys (Enter / Escape / Delete / Backspace)
+      if (e.key === 'Enter' && layerAdjustmentStateRef.current) {
+        e.preventDefault();
+        handleApplyLayerAdjustment();
+        return;
+      }
       if (
         e.key === 'Enter' &&
         activeGradientDraftRef.current &&
@@ -6555,6 +10498,11 @@ export default function App() {
         return;
       }
       if (e.key === 'Escape') {
+        if (layerAdjustmentStateRef.current) {
+          e.preventDefault();
+          handleCancelLayerAdjustment();
+          return;
+        }
         if (activeGradientDraftRef.current) {
           e.preventDefault();
           cancelActiveGradientDraft();
@@ -6584,6 +10532,51 @@ export default function App() {
       }
 
       if (!isOverlayBlockingRef.current) {
+        if (matchesKeyBinding(e, map.addLayer)) {
+          e.preventDefault();
+          handleAddLayer();
+          return;
+        }
+        if (matchesKeyBinding(e, map.deleteLayer)) {
+          e.preventDefault();
+          handleDeleteLayer(activeLayerIdRef.current);
+          return;
+        }
+        if (matchesKeyBinding(e, map.mergeLayer)) {
+          e.preventDefault();
+          handleMergeLayerDown(activeLayerIdRef.current);
+          return;
+        }
+        if (matchesKeyBinding(e, map.clearLayer)) {
+          e.preventDefault();
+          handleClearLayer(activeLayerIdRef.current);
+          return;
+        }
+        if (matchesKeyBinding(e, map.duplicateLayer)) {
+          e.preventDefault();
+          handleDuplicateLayer(activeLayerIdRef.current);
+          return;
+        }
+        if (matchesKeyBinding(e, map.openLayerAdjustment)) {
+          e.preventDefault();
+          handleOpenLayerAdjustment('color');
+          return;
+        }
+        if (matchesKeyBinding(e, map.openLayerFilter)) {
+          e.preventDefault();
+          handleOpenLayerAdjustment('filter');
+          return;
+        }
+        if (matchesKeyBinding(e, map.flipLayerDataHorizontal)) {
+          e.preventDefault();
+          handleFlipLayerDataHorizontal();
+          return;
+        }
+        if (matchesKeyBinding(e, map.flipCanvasDataHorizontal)) {
+          e.preventDefault();
+          handleFlipCanvasDataHorizontal();
+          return;
+        }
         if (matchesKeyBinding(e, map.copySelection)) {
           e.preventDefault();
           handleCopySelection();
@@ -6595,6 +10588,10 @@ export default function App() {
           return;
         }
         if (matchesKeyBinding(e, map.pasteSelection)) {
+          if (!activeSelectionRef.current && tryPasteCopiedFolder()) {
+            e.preventDefault();
+            return;
+          }
           const isStandardModV =
             map.pasteSelection.code === 'KeyV' &&
             map.pasteSelection.mod &&
@@ -6634,21 +10631,24 @@ export default function App() {
         return;
       }
 
-      // 5b) Sketchbook Page Flip Shortcuts (PageUp / PageDown)
-      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (e.key === 'PageDown') {
-          e.preventDefault();
-          void handleNextSketchbookPage();
-          return;
-        }
-        if (e.key === 'PageUp') {
-          e.preventDefault();
-          void handlePrevSketchbookPage();
-          return;
-        }
+      // 5b) Sketchbook Page Flip Shortcuts (customizable; default PageUp / PageDown)
+      if (matchesKeyBinding(e, map.nextPage)) {
+        e.preventDefault();
+        void handleNextSketchbookPage();
+        return;
+      }
+      if (matchesKeyBinding(e, map.prevPage)) {
+        e.preventDefault();
+        void handlePrevSketchbookPage();
+        return;
       }
 
-      // 6) View resets
+      // 6) View resets & horizontal flip preview (customizable; default Shift+H)
+      if (matchesKeyBinding(e, map.flipCanvasViewHorizontal)) {
+        e.preventDefault();
+        handleToggleFlipHorizontal();
+        return;
+      }
       if (matchesKeyBinding(e, map.resetRotation)) {
         e.preventDefault();
         handleResetRotation();
@@ -6714,6 +10714,12 @@ export default function App() {
       } else if (matchesKeyBinding(e, map.toolHand)) {
         e.preventDefault();
         handleSelectTool('hand');
+      } else if (matchesKeyBinding(e, map.toolMoveLayer)) {
+        e.preventDefault();
+        handleSelectTool('moveLayer');
+      } else if (matchesKeyBinding(e, map.toolAutoSelectLayer)) {
+        e.preventDefault();
+        handleSelectTool('autoSelectLayer');
       }
     };
 
@@ -6838,25 +10844,42 @@ export default function App() {
     cancelActiveGradientDraft,
     commitActiveGradientDraft,
     commitActiveTransform,
+    flushTimelapseQueue,
+    handleAddLayer,
+    handleApplyLayerAdjustment,
+    handleCancelLayerAdjustment,
+    handleClearLayer,
     handleClearSelectionPixels,
     handleCopySelection,
     handleCutSelection,
+    handleDeleteLayer,
+    handleDuplicateLayer,
+    handleFlipCanvasDataHorizontal,
+    handleFlipLayerDataHorizontal,
+    handleMergeLayerDown,
+    handleNextSketchbookPage,
+    handleOpenLayerAdjustment,
     handlePasteFromClipboard,
     handlePasteFromOsClipboard,
     handlePenShortcut,
+    handlePrevSketchbookPage,
     handleResetRotation,
     handleResetView,
     handleRotateStep,
     handleSelectLayer,
     handleSelectTool,
     handleStepBrushSize,
+    handleToggleFlipHorizontal,
     handleZoomStep,
+    nudgeSelectedLayersByKey,
     performInstantEyedropperAtCursor,
+    persistBoardMetadata,
     setCanvasHoverPointer,
     showToast,
     startHistoryRepeat,
     stopHistoryRepeat,
     syncBrushCursorElement,
+    tryPasteCopiedFolder,
   ]);
 
   // =========================================================================
@@ -6869,6 +10892,8 @@ export default function App() {
       | 'draw'
       | 'straight-preview'
       | 'pan'
+      | 'move-layer'
+      | 'auto-select-tap'
       | 'gesture'
       | 'fill-rect'
       | 'fill-lasso'
@@ -6880,6 +10905,10 @@ export default function App() {
     primaryPointerType: string | null;
     strokeStartedAt: number;
     lastPanScreen: Point2D | null;
+    moveLayerStartWorld: Point2D | null;
+    moveLayerTargetIds: LayerId[];
+    moveLayerDelta: Point2D;
+    autoSelectStartScreen: Point2D | null;
     eyedropperStartScreen: Point2D | null;
     ignoredTouchStartScreen: Point2D | null;
     ignoredTouchMaxDist: number;
@@ -6899,6 +10928,10 @@ export default function App() {
     primaryPointerType: null,
     strokeStartedAt: 0,
     lastPanScreen: null,
+    moveLayerStartWorld: null,
+    moveLayerTargetIds: [],
+    moveLayerDelta: {x: 0, y: 0},
+    autoSelectStartScreen: null,
     eyedropperStartScreen: null,
     ignoredTouchStartScreen: null,
     ignoredTouchMaxDist: 0,
@@ -7056,6 +11089,15 @@ export default function App() {
         setSelectionDraftScreenPoints(null);
         setIsActivelyDrawing(false);
       }
+      if (state.mode === 'move-layer') {
+        engineRef.current?.clearLayerMovePreview();
+        state.moveLayerStartWorld = null;
+        state.moveLayerTargetIds = [];
+        state.moveLayerDelta = {x: 0, y: 0};
+        setLayerMoveHud(null);
+        setIsActivelyDrawing(false);
+        requestRender();
+      }
 
       if (activeTouches.length === 3) {
         const avgX =
@@ -7111,6 +11153,11 @@ export default function App() {
       return;
     }
 
+    // During live color/filter adjustment preview, block drawing strokes while permitting zoom/pan
+    if (layerAdjustmentStateRef.current) {
+      return;
+    }
+
     // Clicking outside the floating transform box commits the transform cleanly
     if (transformSessionRef.current) {
       const wasImageMode = transformSessionRef.current.mode === 'image';
@@ -7145,6 +11192,51 @@ export default function App() {
       viewportRef.current.vh,
       cameraRef.current
     );
+
+    if (tool === 'autoSelectLayer') {
+      if (e.pointerType === 'touch') {
+        state.mode = 'auto-select-tap';
+        state.primaryPointerId = e.pointerId;
+        state.primaryPointerType = e.pointerType;
+        state.autoSelectStartScreen = {x: e.clientX, y: e.clientY};
+      } else {
+        performAutoSelectLayerAtWorld(worldPos.x, worldPos.y);
+      }
+      return;
+    }
+
+    if (tool === 'moveLayer') {
+      if (moveLayerSettingsRef.current.autoSelectOnTouch) {
+        performAutoSelectLayerAtWorld(worldPos.x, worldPos.y, {quiet: true});
+      }
+      const selIds =
+        selectedLayerIdsRef.current.length > 0
+          ? selectedLayerIdsRef.current
+          : [activeLayerIdRef.current];
+      const targets = collectEditableRasterLayerIdsFromSelection(
+        selIds,
+        board.layers
+      );
+      if (targets.length === 0) {
+        showToast('移動できる表示中・ロック解除済みのレイヤーがありません');
+        return;
+      }
+      if (layerMoveHudTimerRef.current !== null) {
+        window.clearTimeout(layerMoveHudTimerRef.current);
+        layerMoveHudTimerRef.current = null;
+      }
+      state.mode = 'move-layer';
+      state.primaryPointerId = e.pointerId;
+      state.primaryPointerType = e.pointerType;
+      state.moveLayerStartWorld = worldPos;
+      state.moveLayerTargetIds = targets;
+      state.moveLayerDelta = {x: 0, y: 0};
+      engine.setLayerMovePreview(targets, 0, 0);
+      setLayerMoveHud({dx: 0, dy: 0, count: targets.length, axisLocked: null});
+      setIsActivelyDrawing(true);
+      requestRender();
+      return;
+    }
 
     if (tool === 'select') {
       // Dragging inside an existing selection seamlessly lifts & moves its pixels
@@ -7182,11 +11274,18 @@ export default function App() {
     const currentLayer = board.layers.find(
       (l) => l.id === activeLayerIdRef.current
     );
-    if (currentLayer && !currentLayer.visible) {
+    if (!currentLayer) return;
+    if (currentLayer.isFolder) {
+      showToast(
+        'フォルダには直接描画できません（中のレイヤーを選択してください）'
+      );
+      return;
+    }
+    if (!isLayerEffectivelyVisible(currentLayer, board.layers)) {
       showToast(`${currentLayer.name} は非表示です（表示ONで描画できます）`);
       return;
     }
-    if (currentLayer?.locked) {
+    if (isLayerEffectivelyLocked(currentLayer, board.layers)) {
       showToast(`${currentLayer.name} はロック中です（ロック解除で描画できます）`);
       return;
     }
@@ -7206,9 +11305,14 @@ export default function App() {
           cameraRef.current,
           brushSettingsRef.current.color,
           brushSettingsRef.current.opacity,
-          brushSettingsRef.current.fillTolerance
+          brushSettingsRef.current.fillTolerance,
+          {
+            gapClosePx: brushSettingsRef.current.fillGapClose,
+            expandPx: brushSettingsRef.current.fillExpand,
+          }
         );
         if (filled) {
+          recordRecentColor(brushSettingsRef.current.color);
           requestRender();
         }
         return;
@@ -7278,6 +11382,12 @@ export default function App() {
     }
 
     // Standard drawing stroke (pen / watercolor / oil / spray / eraser)
+    if (
+      tool !== 'eraser' &&
+      !(tool === 'spray' && brushSettingsRef.current.airbrushMode === 'blur')
+    ) {
+      recordRecentColor(brushSettingsRef.current.color);
+    }
     state.mode = 'draw';
     state.primaryPointerId = e.pointerId;
     state.primaryPointerType = e.pointerType;
@@ -7338,7 +11448,8 @@ export default function App() {
     const {session: guideSession, initialWorld} = createStrokeGuideSession(
       worldPos,
       currentRuler,
-      straightHeld && currentRuler.straightLineMode === 'realtime'
+      straightHeld && currentRuler.straightLineMode === 'realtime',
+      cameraRef.current.zoom
     );
     strokeGuideSessionRef.current = guideSession;
     const symmetryTransforms = getActiveSymmetryTransforms(currentRuler);
@@ -7643,14 +11754,15 @@ export default function App() {
 
       const scaleDelta = metrics.dist / Math.max(1, state.gesturePrevDist);
       const newZoom = clamp(cur.zoom * scaleDelta, MIN_ZOOM, MAX_ZOOM);
+      const flipX = cur.flipHorizontal ? -1 : 1;
 
       let angleDelta = metrics.angle - state.gesturePrevAngle;
       if (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
       if (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
-      const newRotation = normalizeAngleRad(cur.rotation + angleDelta);
+      const newRotation = normalizeAngleRad(cur.rotation + flipX * angleDelta);
 
       // Keep anchorWorld pinned directly under the new midpoint
-      const dx = (metrics.mid.x - vw / 2) / newZoom;
+      const dx = ((metrics.mid.x - vw / 2) * flipX) / newZoom;
       const dy = (metrics.mid.y - vh / 2) / newZoom;
       const cos = Math.cos(-newRotation);
       const sin = Math.sin(-newRotation);
@@ -7661,14 +11773,21 @@ export default function App() {
       state.gesturePrevDist = metrics.dist;
       state.gesturePrevAngle = metrics.angle;
 
-      updateCamera({x: newX, y: newY, zoom: newZoom, rotation: newRotation});
+      updateCamera({
+        x: newX,
+        y: newY,
+        zoom: newZoom,
+        rotation: newRotation,
+        flipHorizontal: cur.flipHorizontal,
+      });
       return;
     }
 
     if (state.mode === 'pan' && state.primaryPointerId === e.pointerId) {
       if (!state.lastPanScreen) return;
       const cur = cameraRef.current;
-      const dxScreen = e.clientX - state.lastPanScreen.x;
+      const flipX = cur.flipHorizontal ? -1 : 1;
+      const dxScreen = (e.clientX - state.lastPanScreen.x) * flipX;
       const dyScreen = e.clientY - state.lastPanScreen.y;
       const cos = Math.cos(-cur.rotation);
       const sin = Math.sin(-cur.rotation);
@@ -7681,6 +11800,42 @@ export default function App() {
         x: cur.x - dxWorld,
         y: cur.y - dyWorld,
       });
+      return;
+    }
+
+    if (state.mode === 'move-layer' && state.primaryPointerId === e.pointerId) {
+      if (!state.moveLayerStartWorld) return;
+      const localCur = getCanvasLocalScreenPoint(e.clientX, e.clientY);
+      const curWorld = screenToWorld(
+        localCur.x,
+        localCur.y,
+        viewportRef.current.vw,
+        viewportRef.current.vh,
+        cameraRef.current
+      );
+      let dx = curWorld.x - state.moveLayerStartWorld.x;
+      let dy = curWorld.y - state.moveLayerStartWorld.y;
+      let axisLocked: 'x' | 'y' | null = null;
+      if (e.shiftKey) {
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          dy = 0;
+          axisLocked = 'x';
+        } else {
+          dx = 0;
+          axisLocked = 'y';
+        }
+      }
+      const ix = Math.round(dx);
+      const iy = Math.round(dy);
+      state.moveLayerDelta = {x: ix, y: iy};
+      engineRef.current?.setLayerMovePreview(state.moveLayerTargetIds, ix, iy);
+      setLayerMoveHud({
+        dx: ix,
+        dy: iy,
+        count: state.moveLayerTargetIds.length,
+        axisLocked,
+      });
+      requestRender();
       return;
     }
 
@@ -7929,6 +12084,10 @@ export default function App() {
     state.primaryPointerId = null;
     state.primaryPointerType = null;
     state.lastPanScreen = null;
+    state.moveLayerStartWorld = null;
+    state.moveLayerTargetIds = [];
+    state.moveLayerDelta = {x: 0, y: 0};
+    state.autoSelectStartScreen = null;
     state.eyedropperStartScreen = null;
     state.ignoredTouchStartScreen = null;
     state.ignoredTouchMaxDist = 0;
@@ -7976,6 +12135,28 @@ export default function App() {
         engineRef.current?.endStroke();
       } else {
         engineRef.current?.abortStroke();
+      }
+      requestRender();
+    }
+    if (state.mode === 'move-layer') {
+      engineRef.current?.clearLayerMovePreview();
+      setLayerMoveHud(null);
+      if (
+        commitDraw &&
+        (state.moveLayerDelta.x !== 0 || state.moveLayerDelta.y !== 0) &&
+        state.moveLayerTargetIds.length > 0
+      ) {
+        const moved = engineRef.current?.translateLayersWithHistory(
+          state.moveLayerTargetIds,
+          state.moveLayerDelta.x,
+          state.moveLayerDelta.y
+        );
+        if (moved) {
+          setLayerThumbVersion((v) => v + 1);
+          if (activeBoardRef.current) {
+            scheduleTimelapseCommitCapture(activeBoardRef.current.id);
+          }
+        }
       }
       requestRender();
     }
@@ -8163,6 +12344,46 @@ export default function App() {
         );
         requestRender();
       }
+    } else if (state.mode === 'move-layer') {
+      engineRef.current?.clearLayerMovePreview();
+      setLayerMoveHud(null);
+      const {x: ix, y: iy} = state.moveLayerDelta;
+      if (
+        (isExplicitRelease || eventKind === 'lostpointercapture') &&
+        (ix !== 0 || iy !== 0) &&
+        state.moveLayerTargetIds.length > 0
+      ) {
+        const moved = engineRef.current?.translateLayersWithHistory(
+          state.moveLayerTargetIds,
+          ix,
+          iy
+        );
+        if (moved) {
+          setLayerThumbVersion((v) => v + 1);
+          if (activeBoardRef.current) {
+            scheduleTimelapseCommitCapture(activeBoardRef.current.id);
+          }
+        }
+      }
+      requestRender();
+    } else if (state.mode === 'auto-select-tap') {
+      if (eventKind === 'pointerup') {
+        const start = state.autoSelectStartScreen;
+        const moved = start
+          ? Math.hypot(clientX - start.x, clientY - start.y)
+          : 0;
+        if (moved < 18) {
+          const localUp = getCanvasLocalScreenPoint(clientX, clientY);
+          const worldUp = screenToWorld(
+            localUp.x,
+            localUp.y,
+            viewportRef.current.vw,
+            viewportRef.current.vh,
+            cameraRef.current
+          );
+          performAutoSelectLayerAtWorld(worldUp.x, worldUp.y);
+        }
+      }
     } else if (state.mode === 'eyedropper-tap') {
       if (eventKind === 'pointerup') {
         const start = state.eyedropperStartScreen;
@@ -8199,6 +12420,7 @@ export default function App() {
             brushSettingsRef.current.color,
             brushSettingsRef.current.opacity
           );
+          recordRecentColor(brushSettingsRef.current.color);
           requestRender();
         }
       }
@@ -8223,6 +12445,7 @@ export default function App() {
           brushSettingsRef.current.color,
           brushSettingsRef.current.opacity
         );
+        recordRecentColor(brushSettingsRef.current.color);
         requestRender();
       }
       setFillOverlay(null);
@@ -8349,14 +12572,22 @@ export default function App() {
 
   // PC Mouse Wheel Zoom (cursor-anchored) & Shift+Wheel Rotation
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (isOverlayBlocking) {
+    if (isOverlayBlocking || activePopover !== null) {
+      return;
+    }
+    if (e.target !== canvasRef.current) {
+      return;
+    }
+    const hitEl = document.elementFromPoint(e.clientX, e.clientY);
+    if (hitEl && hitEl.closest('[data-ui-overlay="true"]')) {
       return;
     }
     e.preventDefault();
     const cur = cameraRef.current;
 
+    const flipX = cur.flipHorizontal ? -1 : 1;
     if (e.shiftKey) {
-      const deltaRad = (e.deltaY > 0 ? 1 : -1) * degToRad(6);
+      const deltaRad = (e.deltaY > 0 ? 1 : -1) * degToRad(6) * flipX;
       updateCamera({
         ...cur,
         rotation: normalizeAngleRad(cur.rotation + deltaRad),
@@ -8371,7 +12602,7 @@ export default function App() {
 
     // Zoom smoothly toward mouse cursor position
     const anchor = screenToWorld(e.clientX, e.clientY, vw, vh, cur);
-    const dx = (e.clientX - vw / 2) / newZoom;
+    const dx = ((e.clientX - vw / 2) * flipX) / newZoom;
     const dy = (e.clientY - vh / 2) / newZoom;
     const cos = Math.cos(-cur.rotation);
     const sin = Math.sin(-cur.rotation);
@@ -8381,6 +12612,7 @@ export default function App() {
       y: anchor.y - (dx * sin + dy * cos),
       zoom: newZoom,
       rotation: cur.rotation,
+      flipHorizontal: cur.flipHorizontal,
     });
     lastCursorRef.current = {
       x: e.clientX,
@@ -8423,12 +12655,27 @@ export default function App() {
         eyedropper: formatKeyBinding(shortcuts.eyedropperInstant, isMac),
         eraser: formatKeyBinding(shortcuts.toolEraser, isMac),
         hand: formatKeyBinding(shortcuts.toolHand, isMac),
+        moveLayer: formatKeyBinding(shortcuts.toolMoveLayer, isMac),
+        autoSelectLayer: formatKeyBinding(shortcuts.toolAutoSelectLayer, isMac),
       },
       undo: formatKeyBinding(shortcuts.undo, isMac),
       redo: formatKeyBinding(shortcuts.redo, isMac),
       exportImage: formatKeyBinding(shortcuts.exportImage, isMac),
       toggleShortcuts: formatKeyBinding(shortcuts.toggleShortcuts, isMac),
       toggleLayers: formatKeyBinding(shortcuts.toggleLayers, isMac),
+      toggleColorWindow: formatKeyBinding(shortcuts.toggleColorWindow, isMac),
+      flipCanvasViewHorizontal: formatKeyBinding(
+        shortcuts.flipCanvasViewHorizontal,
+        isMac
+      ),
+      flipCanvasDataHorizontal: formatKeyBinding(
+        shortcuts.flipCanvasDataHorizontal,
+        isMac
+      ),
+      flipLayerDataHorizontal: formatKeyBinding(
+        shortcuts.flipLayerDataHorizontal,
+        isMac
+      ),
     }),
     [shortcuts, isMac]
   );
@@ -8442,17 +12689,22 @@ export default function App() {
   const canvasCursorClass =
     activeTool === 'hand'
       ? 'cursor-grab active:cursor-grabbing'
-      : showBrushCursorRing
-        ? 'cursor-none'
-        : 'cursor-crosshair';
+      : activeTool === 'moveLayer'
+        ? 'cursor-move'
+        : activeTool === 'autoSelectLayer'
+          ? 'cursor-pointer'
+          : showBrushCursorRing
+            ? 'cursor-none'
+            : 'cursor-crosshair';
 
   const activeLayerObj = useMemo(
     () => activeBoard?.layers.find((l) => l.id === activeLayerId) ?? null,
     [activeBoard, activeLayerId]
   );
-  const isActiveLayerEditableForDrop = activeLayerObj
-    ? isLayerEditable(activeLayerObj)
-    : false;
+  const isActiveLayerEditableForDrop =
+    activeLayerObj && activeBoard
+      ? isLayerEditable(activeLayerObj, activeBoard.layers)
+      : false;
 
   return (
     <div
@@ -8618,6 +12870,7 @@ export default function App() {
           onDeselect={clearActiveSelection}
           onFlipHorizontal={() => handleFlipTransformAxis('x')}
           onFlipVertical={() => handleFlipTransformAxis('y')}
+          onTogglePerspectiveMode={handleTogglePerspectiveMode}
           onResetTransform={handleResetTransform}
           onCancelTransform={cancelActiveTransform}
           onCommitTransform={() => {
@@ -8673,7 +12926,12 @@ export default function App() {
             >
               {isActiveLayerEditableForDrop ? (
                 <ImagePlus className="w-6 h-6" />
-              ) : !activeLayerObj.visible ? (
+              ) : activeLayerObj.isFolder ? (
+                <Lock className="w-6 h-6" />
+              ) : !isLayerEffectivelyVisible(
+                  activeLayerObj,
+                  activeBoard.layers
+                ) ? (
                 <EyeOff className="w-6 h-6" />
               ) : (
                 <Lock className="w-6 h-6" />
@@ -8692,7 +12950,15 @@ export default function App() {
               <>
                 <p className="text-sm font-semibold text-amber-800">
                   {activeLayerObj.name} は
-                  {!activeLayerObj.visible ? '非表示' : 'ロック中'}です
+                  {activeLayerObj.isFolder
+                    ? 'フォルダ'
+                    : !isLayerEffectivelyVisible(
+                          activeLayerObj,
+                          activeBoard.layers
+                        )
+                      ? '非表示'
+                      : 'ロック中'}
+                  です
                 </p>
                 <p className="mt-1.5 text-xs text-zinc-600 leading-relaxed">
                   {activePopover === 'layers'
@@ -8721,6 +12987,77 @@ export default function App() {
         />
       )}
 
+      {/* Floating Horizontal Flip Preview Indicator (click to restore) */}
+      {camera.flipHorizontal && !isSelectingCrop && (
+        <button
+          type="button"
+          onClick={handleToggleFlipHorizontal}
+          title="クリックまたは Shift+H で左右反転プレビューを解除"
+          className={`fixed z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-900/90 text-white text-[11px] font-medium shadow-md border border-zinc-700/60 backdrop-blur-sm hover:bg-zinc-800 transition-opacity cursor-pointer ${
+            isActivelyDrawing
+              ? 'opacity-30 pointer-events-none'
+              : 'opacity-95'
+          } ${
+            dockPosition === 'top'
+              ? 'bottom-3.5 left-1/2 -translate-x-1/2'
+              : 'top-3.5 left-1/2 -translate-x-1/2'
+          }`}>
+          <FlipHorizontal2 className="w-3.5 h-3.5 text-amber-300" />
+          <span>左右反転中</span>
+          <span className="text-[10px] text-zinc-400 ml-0.5">
+            {dockShortcutHints.flipCanvasViewHorizontal || 'Shift+H'}
+          </span>
+        </button>
+      )}
+
+      {/* Floating ΔX / ΔY px HUD Badge during Layer Move drag or arrow-key nudge */}
+      {layerMoveHud && !isSelectingCrop && (
+        <div
+          aria-live="polite"
+          className={`fixed z-30 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-zinc-900/92 text-white text-[11px] font-mono tabular-nums shadow-md border border-zinc-700/60 backdrop-blur-sm ${
+            dockPosition === 'top'
+              ? camera.flipHorizontal
+                ? 'bottom-14 left-1/2 -translate-x-1/2'
+                : 'bottom-3.5 left-1/2 -translate-x-1/2'
+              : camera.flipHorizontal
+                ? 'top-14 left-1/2 -translate-x-1/2'
+                : 'top-3.5 left-1/2 -translate-x-1/2'
+          }`}
+        >
+          <span className="text-sky-300 font-sans font-semibold">
+            {layerMoveHud.count > 1
+              ? `レイヤー移動 (${layerMoveHud.count}枚)`
+              : 'レイヤー移動'}
+          </span>
+          <span>
+            ΔX {layerMoveHud.dx >= 0 ? `+${layerMoveHud.dx}` : layerMoveHud.dx}{' '}
+            / ΔY {layerMoveHud.dy >= 0 ? `+${layerMoveHud.dy}` : layerMoveHud.dy}{' '}
+            px
+          </span>
+          {layerMoveHud.axisLocked && (
+            <span className="px-1.5 py-0.5 rounded bg-sky-500/25 text-sky-200 text-[10px] font-sans">
+              {layerMoveHud.axisLocked === 'x' ? '水平固定' : '垂直固定'}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Modeless Real-Canvas Live Preview Panel for Layer Color Adjustment & Finishing Filters */}
+      {layerAdjustmentState && !isSelectingCrop && (
+        <LayerAdjustmentPanel
+          kind={layerAdjustmentState.kind}
+          layerName={layerAdjustmentState.layerName}
+          histogram={layerAdjustmentState.histogram}
+          rawHistogramBins={layerAdjustmentState.rawHistogramBins}
+          hasSelection={layerAdjustmentState.hasSelection}
+          dockPosition={dockPosition}
+          onUpdatePreview={handleUpdateLayerAdjustmentPreview}
+          onToggleCompareOriginal={handleToggleLayerAdjustmentCompare}
+          onApply={handleApplyLayerAdjustment}
+          onCancel={handleCancelLayerAdjustment}
+        />
+      )}
+
       {/* Unified Single-Edge Studio Dock (Other 3 Edges Completely Open) */}
       {!isSelectingCrop && activeBoard && (
         <UnifiedEdgeDock
@@ -8729,31 +13066,37 @@ export default function App() {
           storageLabel={storageStatus.label}
           sketchbookPager={
             activeBook && activePage
-              ? {
-                  bookTitle: activeBook.title,
-                  pageWidth: activeBook.pageWidth,
-                  pageHeight: activeBook.pageHeight,
-                  dpi: resolveBookDpi(activeBook),
-                  currentPageNumber: Math.min(
-                    Math.max(1, activeBook.pageIds.length),
-                    Math.max(1, activeBook.pageIds.indexOf(activePage.id) + 1)
-                  ),
-                  totalPages: Math.max(1, activeBook.pageIds.length),
-                  isTransitioning: isPageTransitioning,
-                  needsOsReconnect: storageStatus.needsPermissionReconnect,
-                  savedDirectoryName: storageStatus.savedDirectoryName,
-                  onPrevPage: () => void handlePrevSketchbookPage(),
-                  onNextPage: () => void handleNextSketchbookPage(),
-                  onOpenOverview: () => {
-                    if (activeBoardRef.current) {
-                      persistBoardMetadata(activeBoardRef.current, true);
-                    }
-                    setShowPageOverview(true);
-                  },
-                  onOpenResizeModal: () =>
-                    void handleOpenResizeSketchbook(activeBook.id),
-                  onReconnectOsFolder: () => void handleReconnectOsFolder(),
-                }
+              ? (() => {
+                  const activeDims = resolvePageDimensions(
+                    activeBook,
+                    activePage
+                  );
+                  return {
+                    bookTitle: activeBook.title,
+                    pageWidth: activeDims.width,
+                    pageHeight: activeDims.height,
+                    dpi: resolveBookDpi(activeBook),
+                    currentPageNumber: Math.min(
+                      Math.max(1, activeBook.pageIds.length),
+                      Math.max(1, activeBook.pageIds.indexOf(activePage.id) + 1)
+                    ),
+                    totalPages: Math.max(1, activeBook.pageIds.length),
+                    isTransitioning: isPageTransitioning,
+                    needsOsReconnect: storageStatus.needsPermissionReconnect,
+                    savedDirectoryName: storageStatus.savedDirectoryName,
+                    onPrevPage: () => void handlePrevSketchbookPage(),
+                    onNextPage: () => void handleNextSketchbookPage(),
+                    onOpenOverview: () => {
+                      if (activeBoardRef.current) {
+                        persistBoardMetadata(activeBoardRef.current, true);
+                      }
+                      setShowPageOverview(true);
+                    },
+                    onOpenResizeModal: () =>
+                      void handleOpenResizeSketchbook(activeBook.id),
+                    onReconnectOsFolder: () => void handleReconnectOsFolder(),
+                  };
+                })()
               : undefined
           }
           onMergeLayerDown={handleMergeLayerDown}
@@ -8766,9 +13109,11 @@ export default function App() {
           activePopover={activePopover}
           board={activeBoard}
           activeLayerId={activeLayerId}
+          selectedLayerIds={selectedLayerIds}
           activeTool={activeTool}
           lastCreativeTool={lastCreativeTool}
           brushSettings={brushSettings}
+          recentColors={recentColors}
           gradientSettings={gradientSettings}
           customGradientPresets={customGradientPresets}
           hasActiveSelection={Boolean(activeSelection)}
@@ -8818,6 +13163,7 @@ export default function App() {
             setActivePopover(null);
           }}
           onUpdateBrushSettings={handleUpdateBrushSettings}
+          onResetCurrentTool={handleResetCurrentToolToDefault}
           onBrushSizePreviewChange={handleBrushSizePreviewChange}
           onUpdateGradientSettings={handleUpdateGradientSettings}
           onSaveCustomGradientPreset={handleSaveCustomGradientPreset}
@@ -8829,13 +13175,25 @@ export default function App() {
           onFillWholeViewport={handleFillWholeViewport}
           onSelectLayer={handleSelectLayer}
           onAddLayer={handleAddLayer}
+          onAddFolder={handleAddFolder}
+          onDuplicateLayer={handleDuplicateLayer}
+          onOpenLayerAdjustment={handleOpenLayerAdjustment}
+          getLayerThumbnail={handleGetLayerThumbnail}
+          layerThumbVersion={layerThumbVersion}
           onDeleteLayer={handleDeleteLayer}
           onMoveLayer={handleMoveLayer}
           onReorderLayer={handleReorderLayer}
+          onMoveLayerByDrop={handleMoveLayerByDrop}
+          onMoveLayersByDrop={handleMoveLayersByDrop}
           hasLayerPixels={handleHasLayerPixels}
           onToggleLayerVisibility={handleToggleLayerVisibility}
           onToggleLayerLock={handleToggleLayerLock}
           onChangeLayerOpacity={handleChangeLayerOpacity}
+          onChangeLayerBlendMode={handleChangeLayerBlendMode}
+          onToggleLayerClip={handleToggleLayerClip}
+          onToggleLayerAlphaLock={handleToggleLayerAlphaLock}
+          onToggleFolderExpanded={handleToggleFolderExpanded}
+          onChangeLayerColorTag={handleChangeLayerColorTag}
           onRenameLayer={handleRenameLayer}
           onClearLayer={handleClearLayer}
           onRequestInsertImage={handleRequestInsertImage}
@@ -8849,6 +13207,12 @@ export default function App() {
           onChangeHistoryLimit={handleChangeHistoryLimit}
           onZoomStep={handleZoomStep}
           onRotateStep={handleRotateStep}
+          onToggleFlipHorizontal={handleToggleFlipHorizontal}
+          onFlipCanvasDataHorizontal={handleFlipCanvasDataHorizontal}
+          onFlipLayerDataHorizontal={handleFlipLayerDataHorizontal}
+          lastMoveSlotTool={lastMoveSlotTool}
+          moveLayerSettings={moveLayerSettings}
+          onUpdateMoveLayerSettings={handleUpdateMoveLayerSettings}
           onResetRotation={handleResetRotation}
           onResetView={handleResetView}
           onOpenBoardDrawer={() => setShowBoardDrawer(true)}
@@ -8865,8 +13229,106 @@ export default function App() {
           }}
           onOpenShortcutModal={() => setShowShortcutModal(true)}
           onOpenPressureCurveModal={() => setShowPressureCurveModal(true)}
+          isTextModalOpen={showTextInsertModal}
+          onOpenTextModal={() => {
+            setActivePopover(null);
+            setShowTextInsertModal(true);
+          }}
+          isReferenceWindowOpen={isReferenceWindowOpen}
+          onToggleReferenceWindow={() => setIsReferenceWindowOpen((v) => !v)}
+          isColorWindowOpen={isColorWindowOpen}
+          onToggleColorWindow={() => setIsColorWindowOpen((v) => !v)}
+          isNavigatorOpen={isNavigatorOpen}
+          onToggleNavigator={() => setIsNavigatorOpen((v) => !v)}
+          isTimelapseRecording={Boolean(activePage?.timelapseEnabled)}
+          timelapseFrameCount={timelapseFrameCount}
+          onOpenTimelapseModal={() => {
+            if (activeGradientDraftRef.current) {
+              commitActiveGradientDraft(true);
+            }
+            void flushTimelapseQueue().then(() => {
+              setShowTimelapseModal(true);
+            });
+          }}
+          mangaControls={
+            activeBook && activePage
+              ? {
+                  isSpread: Boolean(activePage.isSpread),
+                  tomboEnabled: resolvePageTombo(activeBook, activePage).enabled,
+                  bindingDirection: normalizeMangaBindingDirection(
+                    activeBook.bindingDirection
+                  ),
+                  onToggleTombo: () => void handleTogglePageTombo(),
+                  onOpenTomboModal: () => {
+                    setActivePopover(null);
+                    setShowMangaTomboModal(true);
+                  },
+                  onToggleSpread: () => void handleTogglePageSpread(),
+                  onOpenPanelTemplateModal: () => {
+                    setActivePopover(null);
+                    setShowMangaPanelModal(true);
+                  },
+                  onCreateNameThreeLayers: handleCreateMangaNameThreeLayers,
+                }
+              : undefined
+          }
+          onOpenDrawingGuideModal={(mode) => {
+            setActivePopover(null);
+            setDrawingGuideModalMode(mode);
+          }}
+          onNotify={showToast}
         />
       )}
+
+      {/* Floating Draggable/Resizable Canvas Navigator Sub-View */}
+      {activeBook && activeBoard && (
+        <CanvasNavigatorWindow
+          isOpen={isNavigatorOpen}
+          engine={engineRef.current}
+          layers={activeBoard.layers}
+          backgroundColor={activeBoard.backgroundColor}
+          grid={resolveBoardGridSettings(activeBoard.grid)}
+          pageWidth={resolvePageDimensions(activeBook, activePage).width}
+          pageHeight={resolvePageDimensions(activeBook, activePage).height}
+          vw={viewport.vw}
+          vh={viewport.vh}
+          camera={camera}
+          refreshVersion={layerThumbVersion}
+          onPanCameraToWorld={handlePanCameraToWorld}
+          onFitView={handleResetView}
+          onClose={() => setIsNavigatorOpen(false)}
+        />
+      )}
+
+      {/* Floating Draggable/Resizable Reference Image Sub-View */}
+      <ReferenceImageWindow
+        isOpen={isReferenceWindowOpen}
+        vw={viewport.vw}
+        vh={viewport.vh}
+        onPickColor={handlePickReferenceColor}
+        onNotify={showToast}
+        onClose={() => setIsReferenceWindowOpen(false)}
+      />
+
+      {/* Independent Draggable Floating Color Picker Window */}
+      <ColorPickerWindow
+        isOpen={isColorWindowOpen}
+        color={brushSettings.color}
+        recentColors={recentColors}
+        dockPosition={dockPosition}
+        shortcutHint={dockShortcutHints.toggleColorWindow}
+        onChangeColor={(hex) => handleUpdateBrushSettings({color: hex})}
+        onClose={() => setIsColorWindowOpen(false)}
+      />
+
+      {/* Horizontal / Vertical Text Insert Modal */}
+      <TextInsertModal
+        isOpen={showTextInsertModal}
+        defaultColor={brushSettings.color}
+        activeLayerName={activeLayerObj?.name ?? '現在のレイヤー'}
+        onPlaceText={handlePlaceTextCanvas}
+        onClose={() => setShowTextInsertModal(false)}
+      />
 
       {/* Multi-Book Drawer + OS Storage, Resize Modal & Page Overview */}
       <SketchbookDrawer
@@ -8886,8 +13348,10 @@ export default function App() {
         onConnectOsFolder={() => void handleConnectOsFolder()}
         onReconnectOsFolder={() => void handleReconnectOsFolder()}
         onDisconnectOsFolder={() => void handleDisconnectOsFolder()}
-        onExportBookArchive={() => void handleExportBookArchive()}
+        onExportBookArchive={(bookId) => void handleExportBookArchive(bookId)}
         onImportBookArchive={(file) => void handleImportBookArchive(file)}
+        onExportCurrentPagePsd={() => void handleOpenPsdExportModal()}
+        onImportPsdFile={(file) => void handleImportPsdFile(file)}
         onPrintBookPdf={() => void handlePrintBookPdf()}
         onOpenSettingsMigration={() => {
           setPendingImportFile(null);
@@ -8936,6 +13400,8 @@ export default function App() {
           onReorderPages={(fromIdx, toIdx) =>
             void handleReorderSketchbookPages(fromIdx, toIdx)
           }
+          onTogglePageSpread={(pid) => void handleTogglePageSpread(pid)}
+          onTogglePageTombo={(pid) => void handleTogglePageTombo(pid)}
         />
       )}
 
@@ -9017,11 +13483,113 @@ export default function App() {
           engine={engineRef.current}
           isBoundedPage={true}
           pageDpi={activeBook ? resolveBookDpi(activeBook) : undefined}
+          totalPages={activeBook?.pageIds.length ?? 1}
           defaultExportScale={2}
+          tomboOverlay={
+            activeBook && activePage
+              ? {
+                  tombo: resolvePageTombo(activeBook, activePage),
+                  dpi: resolveBookDpi(activeBook),
+                  isSpread: Boolean(activePage.isSpread),
+                }
+              : undefined
+          }
           onChangeScope={setExportScope}
           onStartCropSelection={handleStartCropSelection}
+          onExportAllPagesSequential={handleExportAllPagesSequential}
           onClose={() => setShowExportModal(false)}
           onExportComplete={showToast}
+        />
+      )}
+
+      {/* Manga Manuscript Tombo Settings Modal (Phase S-1) */}
+      {activeBook && activePage && (
+        <MangaTomboModal
+          isOpen={showMangaTomboModal}
+          tombo={resolvePageTombo(activeBook, activePage)}
+          bindingDirection={normalizeMangaBindingDirection(
+            activeBook.bindingDirection
+          )}
+          pageWidth={resolvePageDimensions(activeBook, activePage).width}
+          pageHeight={resolvePageDimensions(activeBook, activePage).height}
+          dpi={resolveBookDpi(activeBook)}
+          isSpread={Boolean(activePage.isSpread)}
+          onClose={() => setShowMangaTomboModal(false)}
+          onSave={(nextTombo, nextBinding, applyAsDefault) =>
+            void handleSaveMangaTombo(nextTombo, nextBinding, applyAsDefault)
+          }
+        />
+      )}
+
+      {/* Manga 10 Panel Templates Modal (Phase S-2) */}
+      {activeBook && activePage && (
+        <MangaPanelTemplateModal
+          isOpen={showMangaPanelModal}
+          pageWidth={resolvePageDimensions(activeBook, activePage).width}
+          pageHeight={resolvePageDimensions(activeBook, activePage).height}
+          dpi={resolveBookDpi(activeBook)}
+          isSpread={Boolean(activePage.isSpread)}
+          bindingDirection={normalizeMangaBindingDirection(
+            activeBook.bindingDirection
+          )}
+          tombo={resolvePageTombo(activeBook, activePage)}
+          onClose={() => setShowMangaPanelModal(false)}
+          onInsert={handleInsertMangaPanelTemplate}
+        />
+      )}
+
+      {/* Step 11: Drawing Auxiliary Guide Template Modal (Planar/Spatial Grids & Head Proportions) */}
+      {activeBook && activePage && (
+        <DrawingGuideTemplateModal
+          isOpen={Boolean(drawingGuideModalMode)}
+          initialMode={drawingGuideModalMode ?? 'grid'}
+          pageWidth={resolvePageDimensions(activeBook, activePage).width}
+          pageHeight={resolvePageDimensions(activeBook, activePage).height}
+          onClose={() => setDrawingGuideModalMode(null)}
+          onInsert={handleInsertDrawingGuide}
+        />
+      )}
+
+      {/* Enhanced PSD Export Modal for CLIP STUDIO PAINT Migration (Phase S-3) */}
+      {activeBook && (
+        <PsdExportModal
+          isOpen={showPsdExportModal}
+          book={activeBook}
+          activePageIndex={
+            activePage
+              ? Math.max(0, activeBook.pageIds.indexOf(activePage.id))
+              : 0
+          }
+          activePage={activePage}
+          spreadPageCount={psdModalMeta.spreadPageCount}
+          anyTomboEnabled={psdModalMeta.anyTomboEnabled}
+          activeTomboEnabled={
+            activePage
+              ? resolvePageTombo(activeBook, activePage).enabled
+              : false
+          }
+          onClose={() => setShowPsdExportModal(false)}
+          onExport={handleExportPsdModal}
+        />
+      )}
+
+      {/* Per-Page Lightweight Timelapse Player & Exporter */}
+      {activeBook && activePage && (
+        <TimelapseModal
+          isOpen={showTimelapseModal}
+          pageId={activePage.id}
+          pageLabel={`P.${Math.max(1, activeBook.pageIds.indexOf(activePage.id) + 1)}`}
+          bookTitle={activeBook.title}
+          isRecordingEnabled={Boolean(activePage.timelapseEnabled)}
+          frameVersion={timelapseFrameVersion}
+          onToggleRecording={handleToggleTimelapseRecording}
+          onFramesCleared={() => {
+            clearTimelapseQueue();
+            setTimelapseFrameCount(0);
+            setTimelapseFrameVersion((v) => v + 1);
+          }}
+          onNotify={showToast}
+          onClose={() => setShowTimelapseModal(false)}
         />
       )}
 

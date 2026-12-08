@@ -1,6 +1,7 @@
 import React, {useEffect, useState} from 'react';
 import {RotateCcw, X} from 'lucide-react';
 import {
+  EMPTY_KEY_BINDING,
   KeyBinding,
   SHORTCUT_CATEGORIES,
   SHORTCUT_DEFINITIONS,
@@ -9,6 +10,7 @@ import {
   captureKeyBinding,
   findConflictingAction,
   formatKeyBinding,
+  isKeyBindingEmpty,
 } from '../shortcuts/shortcutRegistry';
 
 interface ShortcutSettingsModalProps {
@@ -150,8 +152,10 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
 
   return (
     <div
+      data-ui-overlay="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 backdrop-blur-[2px] p-4"
       onPointerDown={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
       onClick={() => {
         if (!recordingId) onClose();
       }}
@@ -202,6 +206,7 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
                   {items.map((item) => {
                     const isRecording = recordingId === item.id;
                     const binding = shortcuts[item.id];
+                    const isUnbound = isKeyBindingEmpty(binding);
                     const formatted = formatKeyBinding(binding, isMac);
 
                     return (
@@ -220,20 +225,42 @@ export const ShortcutSettingsModal: React.FC<ShortcutSettingsModalProps> = ({
                           )}
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.currentTarget.blur();
-                            setRecordingId(isRecording ? null : item.id);
-                          }}
-                          className={`min-h-[34px] min-w-[88px] px-3 rounded-lg border text-xs font-mono font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            isRecording
-                              ? 'bg-blue-600 text-white border-blue-600 ring-2 ring-blue-200'
-                              : 'bg-zinc-50 text-zinc-800 border-zinc-200 hover:border-zinc-400 hover:bg-white'
-                          }`}
-                        >
-                          {isRecording ? 'キーを入力...' : formatted}
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!isUnbound && !isRecording && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onUpdateShortcut(item.id, {...EMPTY_KEY_BINDING});
+                                setNotice(`「${item.label}」の割り当てを解除しました`);
+                              }}
+                              title="ショートカット割り当てを解除"
+                              aria-label={`${item.label}の割り当てを解除`}
+                              className="w-7 h-7 flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              setRecordingId(isRecording ? null : item.id);
+                            }}
+                            className={`min-h-[34px] min-w-[88px] px-3 rounded-lg border text-xs font-mono font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              isRecording
+                                ? 'bg-blue-600 text-white border-blue-600 ring-2 ring-blue-200'
+                                : isUnbound
+                                  ? 'bg-zinc-50/70 text-zinc-400 border-dashed border-zinc-300 hover:border-zinc-400 hover:text-zinc-700 hover:bg-white'
+                                  : 'bg-zinc-50 text-zinc-800 border-zinc-200 hover:border-zinc-400 hover:bg-white'
+                            }`}
+                          >
+                            {isRecording
+                              ? 'キーを入力...'
+                              : isUnbound
+                                ? '未設定'
+                                : formatted}
+                          </button>
+                        </div>
                       </div>
                     );
                   })}

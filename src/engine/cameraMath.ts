@@ -27,7 +27,8 @@ export function screenToWorld(
   vh: number,
   camera: CameraState
 ): Point2D {
-  const dx = (sx - vw / 2) / camera.zoom;
+  const flipX = camera.flipHorizontal ? -1 : 1;
+  const dx = ((sx - vw / 2) * flipX) / camera.zoom;
   const dy = (sy - vh / 2) / camera.zoom;
   const cos = Math.cos(-camera.rotation);
   const sin = Math.sin(-camera.rotation);
@@ -44,12 +45,13 @@ export function worldToScreen(
   vh: number,
   camera: CameraState
 ): Point2D {
+  const flipX = camera.flipHorizontal ? -1 : 1;
   const dx = wx - camera.x;
   const dy = wy - camera.y;
   const cos = Math.cos(camera.rotation);
   const sin = Math.sin(camera.rotation);
   return {
-    x: vw / 2 + (dx * cos - dy * sin) * camera.zoom,
+    x: vw / 2 + flipX * (dx * cos - dy * sin) * camera.zoom,
     y: vh / 2 + (dx * sin + dy * cos) * camera.zoom,
   };
 }

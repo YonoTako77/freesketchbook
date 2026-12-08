@@ -1,9 +1,13 @@
 import React, {useEffect, useState} from 'react';
 import {Crop, Loader2, Scaling, X} from 'lucide-react';
 import {
+  MangaBindingDirection,
+  MangaTomboSettings,
   ResizeAnchor,
   SketchbookRecord,
   SketchbookResizeMode,
+  createDefaultMangaTomboSettings,
+  normalizeMangaBindingDirection,
   resolveBookDpi,
 } from '../types/sketchbook';
 import {
@@ -28,6 +32,9 @@ interface SketchbookResizeModalProps {
     newDpi: number;
     newResolutionScale: number;
     newSizePreset: CanvasSizeDraft['sizePreset'];
+    bindingDirection: MangaBindingDirection;
+    defaultSpread: boolean;
+    defaultTombo?: MangaTomboSettings;
     mode: SketchbookResizeMode;
     anchor: ResizeAnchor;
   }) => void;
@@ -61,11 +68,18 @@ export const SketchbookResizeModal: React.FC<SketchbookResizeModalProps> = ({
   const [draft, setDraft] = useState<CanvasSizeDraft>(() =>
     createInitialCanvasSizeDraft({viewportWidth, viewportHeight})
   );
+  const [bindingDirection, setBindingDirection] =
+    useState<MangaBindingDirection>('rtl');
+  const [defaultSpread, setDefaultSpread] = useState(false);
+  const [defaultTomboEnabled, setDefaultTomboEnabled] = useState(false);
 
   useEffect(() => {
     if (!isOpen || !book) return;
     setMode('resample');
     setAnchor('mc');
+    setBindingDirection(normalizeMangaBindingDirection(book.bindingDirection));
+    setDefaultSpread(Boolean(book.defaultSpread));
+    setDefaultTomboEnabled(Boolean(book.defaultTombo?.enabled));
     setDraft(
       createInitialCanvasSizeDraft({
         viewportWidth,
@@ -82,10 +96,18 @@ export const SketchbookResizeModal: React.FC<SketchbookResizeModalProps> = ({
   if (!isOpen || !book) return null;
 
   const currentDpi = resolveBookDpi(book);
+  const currentBinding = normalizeMangaBindingDirection(book.bindingDirection);
+  const currentDefaultSpread = Boolean(book.defaultSpread);
+  const currentDefaultTomboEnabled = Boolean(book.defaultTombo?.enabled);
+
   const dimensionsChanged =
     draft.width !== book.pageWidth || draft.height !== book.pageHeight;
   const metadataChanged =
-    draft.dpi !== currentDpi || draft.sizePreset !== book.sizePreset;
+    draft.dpi !== currentDpi ||
+    draft.sizePreset !== book.sizePreset ||
+    bindingDirection !== currentBinding ||
+    defaultSpread !== currentDefaultSpread ||
+    defaultTomboEnabled !== currentDefaultTomboEnabled;
   const hasAnyChange = dimensionsChanged || metadataChanged;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -97,6 +119,18 @@ export const SketchbookResizeModal: React.FC<SketchbookResizeModalProps> = ({
         ? Math.round(prevScale * draft.resolutionScale * 100) / 100
         : draft.resolutionScale;
 
+    const nextDefaultTombo = defaultTomboEnabled
+      ? createDefaultMangaTomboSettings({
+          ...(book.defaultTombo ?? {}),
+          enabled: true,
+        })
+      : book.defaultTombo
+        ? createDefaultMangaTomboSettings({
+            ...book.defaultTombo,
+            enabled: false,
+          })
+        : undefined;
+
     onConfirmResize({
       bookId: book.id,
       newWidth: draft.width,
@@ -104,6 +138,9 @@ export const SketchbookResizeModal: React.FC<SketchbookResizeModalProps> = ({
       newDpi: draft.dpi,
       newResolutionScale: computedNextScale,
       newSizePreset: draft.sizePreset,
+      bindingDirection,
+      defaultSpread,
+      defaultTombo: nextDefaultTombo,
       mode,
       anchor,
     });
@@ -262,6 +299,87 @@ export const SketchbookResizeModal: React.FC<SketchbookResizeModalProps> = ({
             scaleSectionLabel="現在サイズ／基準サイズからの倍率"
             onChange={setDraft}
           />
+
+          {/* Book-level Manga Manuscript Defaults */}
+          <div className="pt-2 border-t border-zinc-100 space-y-2.5">
+            <span className="block text-[11px] font-medium text-zinc-500">
+              マンガ原稿設定（ブック既定値）
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <span className="block text-[10px] text-zinc-500 mb-1">
+                  綴じ方向
+                </span>
+                <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-zinc-100">
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setBindingDirection('rtl')}
+                    className={`min-h-[32px] rounded-md text-xs font-medium transition-colors ${
+                      bindingDirection === 'rtl'
+                        ? 'bg-zinc-900 text-white'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    右綴じ
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setBindingDirection('ltr')}
+                    className={`min-h-[32px] rounded-md text-xs font-medium transition-colors ${
+                      bindingDirection === 'ltr'
+                        ? 'bg-zinc-900 text-white'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    左綴じ
+                  </button>
+                </div>
+              </div>
+              <div>
+                <span className="block text-[10px] text-zinc-500 mb-1">
+                  新規ページの既定形式
+                </span>
+                <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-zinc-100">
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setDefaultSpread(false)}
+                    className={`min-h-[32px] rounded-md text-xs font-medium transition-colors ${
+                      !defaultSpread
+                        ? 'bg-zinc-900 text-white'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    単一
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setDefaultSpread(true)}
+                    className={`min-h-[32px] rounded-md text-xs font-medium transition-colors ${
+                      defaultSpread
+                        ? 'bg-zinc-900 text-white'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    見開き
+                  </button>
+                </div>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-zinc-700 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={isProcessing}
+                checked={defaultTomboEnabled}
+                onChange={(e) => setDefaultTomboEnabled(e.target.checked)}
+                className="rounded border-zinc-300 text-sky-600 focus:ring-sky-500"
+              />
+              <span>新規ページに日本式トンボ枠を初期挿入する</span>
+            </label>
+          </div>
 
           {/* Before -> After Summary */}
           <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 px-3.5 py-2.5 space-y-1">

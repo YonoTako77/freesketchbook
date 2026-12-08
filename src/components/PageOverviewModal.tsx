@@ -1,19 +1,28 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
+  BookOpen,
   Copy,
+  Crop,
   FilePlus2,
   GripVertical,
   Plus,
   Trash2,
   X,
 } from 'lucide-react';
-import {SketchbookRecord} from '../types/sketchbook';
+import {
+  MAX_PAGE_DIM,
+  SketchbookPageRecord,
+  SketchbookRecord,
+  normalizeMangaBindingDirection,
+  resolvePageTombo,
+} from '../types/sketchbook';
 import {SketchbookStorageAdapter} from '../storage/sketchbookStorage';
 
 interface PageOverviewModalProps {
   isOpen: boolean;
   book: SketchbookRecord;
   activePageId: string;
+  activePage?: SketchbookPageRecord | null;
   activePageThumbnail?: string;
   adapter: SketchbookStorageAdapter | null;
   onClose: () => void;
@@ -23,12 +32,15 @@ interface PageOverviewModalProps {
   onDuplicatePage: (pageId: string) => void;
   onDeletePage: (pageId: string) => void;
   onReorderPages: (fromIndex: number, toIndex: number) => void;
+  onTogglePageSpread?: (pageId: string) => Promise<void> | void;
+  onTogglePageTombo?: (pageId: string) => Promise<void> | void;
 }
 
 export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
   isOpen,
   book,
   activePageId,
+  activePage,
   activePageThumbnail,
   adapter,
   onClose,
@@ -38,8 +50,13 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
   onDuplicatePage,
   onDeletePage,
   onReorderPages,
+  onTogglePageSpread,
+  onTogglePageTombo,
 }) => {
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [pageMetaMap, setPageMetaMap] = useState<
+    Record<string, {isSpread: boolean; tomboEnabled: boolean}>
+  >({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [dragFromIdx, setDragFromIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
@@ -51,36 +68,58 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
     currentOverIndex: number;
   } | null>(null);
 
-  // Lazy-load persisted thumbnails for pages in the book
+  // Lazy-load persisted thumbnails & manga metadata (isSpread, tombo) for pages in the book
   useEffect(() => {
     if (!isOpen || !adapter) return;
     let cancelled = false;
     setConfirmDeleteId(null);
 
-    const loadAllThumbnails = async () => {
-      const nextMap: Record<string, string> = {};
+    const loadAllPages = async () => {
+      const nextThumbs: Record<string, string> = {};
+      const nextMeta: Record<string, {isSpread: boolean; tomboEnabled: boolean}> =
+        {};
       if (activePageThumbnail) {
-        nextMap[activePageId] = activePageThumbnail;
+        nextThumbs[activePageId] = activePageThumbnail;
+      }
+      if (activePage && activePage.id === activePageId) {
+        nextMeta[activePageId] = {
+          isSpread: Boolean(activePage.isSpread),
+          tomboEnabled: resolvePageTombo(book, activePage).enabled,
+        };
       }
       for (const pageId of book.pageIds) {
         if (cancelled) return;
-        if (pageId === activePageId && activePageThumbnail) continue;
+        if (pageId === activePageId && activePage) continue;
         const page = await adapter.loadPage(book.id, pageId);
         if (cancelled) return;
         if (page?.thumbnailDataUrl) {
-          nextMap[pageId] = page.thumbnailDataUrl;
+          nextThumbs[pageId] = page.thumbnailDataUrl;
         }
+        nextMeta[pageId] = {
+          isSpread: Boolean(page?.isSpread),
+          tomboEnabled: resolvePageTombo(book, page).enabled,
+        };
       }
       if (!cancelled) {
-        setThumbnails((prev) => ({...prev, ...nextMap}));
+        setThumbnails((prev) => ({...prev, ...nextThumbs}));
+        setPageMetaMap((prev) => ({...prev, ...nextMeta}));
       }
     };
 
-    void loadAllThumbnails();
+    void loadAllPages();
     return () => {
       cancelled = true;
     };
-  }, [activePageId, activePageThumbnail, adapter, book.id, book.pageIds, isOpen]);
+  }, [
+    activePage,
+    activePageId,
+    activePageThumbnail,
+    adapter,
+    book,
+    book.id,
+    book.pageIds,
+    isOpen,
+  ]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -167,8 +206,11 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
 
   if (!isOpen) return null;
 
-  const aspectRatio = `${book.pageWidth} / ${book.pageHeight}`;
   const canDelete = book.pageIds.length > 1;
+  const bindingLabel =
+    normalizeMangaBindingDirection(book.bindingDirection) === 'rtl'
+      ? '右綴じ'
+      : '左綴じ';
 
   return (
     <div
@@ -187,16 +229,19 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-zinc-200/80 shrink-0">
           <div className="min-w-0">
-            <div className="flex items-baseline gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm sm:text-base font-semibold tracking-tight text-zinc-900 truncate">
                 {book.title}
               </h2>
               <span className="font-mono text-xs tabular-nums text-zinc-500 shrink-0">
                 全 {book.pageIds.length} ページ
               </span>
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 shrink-0">
+                {bindingLabel}
+              </span>
             </div>
             <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
-              タップで移動・左上のグリップをドラッグでページ順を入れ替え
+              タップで移動・左上のグリップをドラッグで入替・カード下から見開き／トンボ切替
             </p>
           </div>
 
@@ -232,6 +277,20 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                 pageId === activePageId && activePageThumbnail
                   ? activePageThumbnail
                   : thumbnails[pageId];
+              const meta =
+                isCurrent && activePage
+                  ? {
+                      isSpread: Boolean(activePage.isSpread),
+                      tomboEnabled: resolvePageTombo(book, activePage).enabled,
+                    }
+                  : (pageMetaMap[pageId] ?? {
+                      isSpread: false,
+                      tomboEnabled: Boolean(book.defaultTombo?.enabled),
+                    });
+              const cardPageW = meta.isSpread
+                ? Math.min(MAX_PAGE_DIM, book.pageWidth * 2)
+                : book.pageWidth;
+              const cardAspectRatio = `${cardPageW} / ${book.pageHeight}`;
               const isDragged = dragFromIdx === index;
               const isDropTarget =
                 dragFromIdx !== null &&
@@ -253,7 +312,7 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                         : 'border-zinc-200 hover:border-zinc-300'
                   } ${isDragged ? 'opacity-45' : ''}`}
                 >
-                  {/* Top Bar: Drag Grip + Page Number */}
+                  {/* Top Bar: Drag Grip + Page Number + Spread/Tombo Badges */}
                   <div className="flex items-center justify-between gap-1 px-2 py-1.5 border-b border-zinc-100 bg-zinc-50/70">
                     <div className="flex items-center gap-1 min-w-0">
                       <div
@@ -271,18 +330,30 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                         <GripVertical className="w-3.5 h-3.5" />
                       </div>
                       <span
-                        className={`font-mono text-xs font-semibold tabular-nums ${
+                        className={`font-mono text-xs font-semibold tabular-nums shrink-0 ${
                           isCurrent ? 'text-zinc-900' : 'text-zinc-600'
                         }`}
                       >
                         P.{index + 1}
                       </span>
                     </div>
-                    {isCurrent && (
-                      <span className="text-[10px] font-semibold text-zinc-900 px-1.5 py-0.5 rounded bg-zinc-200/80">
-                        表示中
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {meta.isSpread && (
+                        <span className="text-[9px] font-semibold text-indigo-700 px-1 py-0.5 rounded bg-indigo-100/90 leading-none">
+                          見開き
+                        </span>
+                      )}
+                      {meta.tomboEnabled && (
+                        <span className="text-[9px] font-semibold text-sky-700 px-1 py-0.5 rounded bg-sky-100/90 leading-none">
+                          トンボ
+                        </span>
+                      )}
+                      {isCurrent && (
+                        <span className="text-[9px] font-semibold text-zinc-900 px-1 py-0.5 rounded bg-zinc-200/80 leading-none">
+                          表示中
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {/* Page Preview Surface */}
@@ -295,8 +366,8 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                     className="w-full p-2.5 bg-zinc-100/80 flex items-center justify-center hover:bg-zinc-200/50 transition-colors"
                   >
                     <div
-                      style={{aspectRatio}}
-                      className="w-full max-h-[148px] bg-white border border-zinc-200/90 shadow-xs overflow-hidden flex items-center justify-center"
+                      style={{aspectRatio: cardAspectRatio}}
+                      className="w-full max-h-[144px] bg-white border border-zinc-200/90 shadow-xs overflow-hidden flex items-center justify-center relative"
                     >
                       {thumb ? (
                         <img
@@ -307,11 +378,71 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                         />
                       ) : (
                         <span className="text-[11px] font-mono text-zinc-300">
-                          白紙
+                          {meta.isSpread ? '見開き白紙' : '白紙'}
                         </span>
+                      )}
+                      {meta.isSpread && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute inset-y-0 left-1/2 w-px border-l border-dashed border-sky-400/70 pointer-events-none"
+                        />
                       )}
                     </div>
                   </button>
+
+                  {/* Per-page Manga Quick Toggles (Spread / Tombo) */}
+                  {(onTogglePageSpread || onTogglePageTombo) && (
+                    <div className="grid grid-cols-2 border-t border-zinc-100 divide-x divide-zinc-100 bg-zinc-50/40">
+                      {onTogglePageSpread && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setPageMetaMap((prev) => ({
+                              ...prev,
+                              [pageId]: {
+                                ...meta,
+                                isSpread: !meta.isSpread,
+                              },
+                            }));
+                            await onTogglePageSpread(pageId);
+                          }}
+                          title="単一ページと見開きページを切替"
+                          className={`min-h-[30px] px-1.5 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors ${
+                            meta.isSpread
+                              ? 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100/80'
+                              : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100/70'
+                          }`}
+                        >
+                          <BookOpen className="w-3 h-3 shrink-0" />
+                          <span>{meta.isSpread ? '見開き' : '単一'}</span>
+                        </button>
+                      )}
+                      {onTogglePageTombo && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setPageMetaMap((prev) => ({
+                              ...prev,
+                              [pageId]: {
+                                ...meta,
+                                tomboEnabled: !meta.tomboEnabled,
+                              },
+                            }));
+                            await onTogglePageTombo(pageId);
+                          }}
+                          title="このページのトンボ枠表示を切替"
+                          className={`min-h-[30px] px-1.5 flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors ${
+                            meta.tomboEnabled
+                              ? 'bg-sky-50 text-sky-700 hover:bg-sky-100/80'
+                              : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100/70'
+                          }`}
+                        >
+                          <Crop className="w-3 h-3 shrink-0" />
+                          <span>{meta.tomboEnabled ? 'トンボON' : 'トンボOFF'}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Action Row */}
                   {confirmDeleteId === pageId ? (
@@ -346,7 +477,7 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                         onClick={() => onInsertPageAfter(pageId)}
                         title="このページの次に白紙を挿入"
                         aria-label={`P.${index + 1}の次に白紙を挿入`}
-                        className="min-h-[36px] flex items-center justify-center text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 transition-colors"
+                        className="min-h-[34px] flex items-center justify-center text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 transition-colors"
                       >
                         <FilePlus2 className="w-3.5 h-3.5" />
                       </button>
@@ -355,7 +486,7 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                         onClick={() => onDuplicatePage(pageId)}
                         title="このページを複製"
                         aria-label={`P.${index + 1}を複製`}
-                        className="min-h-[36px] flex items-center justify-center text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 transition-colors"
+                        className="min-h-[34px] flex items-center justify-center text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 transition-colors"
                       >
                         <Copy className="w-3.5 h-3.5" />
                       </button>
@@ -369,7 +500,7 @@ export const PageOverviewModal: React.FC<PageOverviewModalProps> = ({
                             : '最後の1ページは削除できません'
                         }
                         aria-label={`P.${index + 1}を削除`}
-                        className={`min-h-[36px] flex items-center justify-center transition-colors ${
+                        className={`min-h-[34px] flex items-center justify-center transition-colors ${
                           canDelete
                             ? 'text-zinc-500 hover:text-red-600 hover:bg-red-50/50'
                             : 'text-zinc-300 cursor-not-allowed'

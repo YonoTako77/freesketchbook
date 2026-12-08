@@ -108,6 +108,7 @@ interface CanvasSizeResolutionFormProps {
   /** When true, shows compact spacing suitable for the sidebar drawer */
   compact?: boolean;
   onChange: (next: CanvasSizeDraft) => void;
+  onPresetPicked?: (preset: SketchbookSizePreset) => void;
 }
 
 export const CanvasSizeResolutionForm: React.FC<
@@ -119,6 +120,7 @@ export const CanvasSizeResolutionForm: React.FC<
   scaleSectionLabel = '簡易倍率（ワンタップ高解像度化）',
   compact = false,
   onChange,
+  onPresetPicked,
 }) => {
   const [unit, setUnit] = useState<'px' | 'mm'>('px');
   const [lockAspect, setLockAspect] = useState(true);
@@ -155,6 +157,8 @@ export const CanvasSizeResolutionForm: React.FC<
   );
 
   const handleSelectPreset = (preset: SketchbookSizePreset) => {
+    onPresetPicked?.(preset);
+
     if (preset.id === 'device') {
       const keepScale =
         draft.resolutionScale > 0 && draft.resolutionScale <= 3
@@ -174,6 +178,26 @@ export const CanvasSizeResolutionForm: React.FC<
         wasClamped: scaled.wasClamped,
         baseWidth: scaled.baseWidth,
         baseHeight: scaled.baseHeight,
+      });
+      return;
+    }
+
+    if (preset.category === 'manga') {
+      // Manga manuscript & Webtoon presets apply exact standard pixel dimensions & default DPI
+      onChange({
+        sizePreset: preset.id,
+        width: preset.width,
+        height: preset.height,
+        dpi: preset.defaultDpi,
+        resolutionScale:
+          preset.kind === 'physical'
+            ? Math.round((preset.defaultDpi / DEFAULT_PRINT_DPI) * 100) / 100
+            : 1,
+        wasClamped: false,
+        baseWidth: preset.width,
+        baseHeight: preset.height,
+        baseWidthMm: preset.widthMm,
+        baseHeightMm: preset.heightMm,
       });
       return;
     }
@@ -410,39 +434,80 @@ export const CanvasSizeResolutionForm: React.FC<
   return (
     <div className={compact ? 'space-y-3' : 'space-y-4'}>
       {/* 1. Base Paper / Screen Presets */}
-      <div>
-        <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
-          基準サイズ
-        </span>
-        <div className="grid grid-cols-2 gap-1.5">
-          {presets.map((preset) => {
-            const active = draft.sizePreset === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => handleSelectPreset(preset)}
-                className={`min-h-[46px] px-2.5 py-1.5 rounded-xl border text-left transition-colors ${
-                  active
-                    ? 'border-zinc-900 bg-zinc-900 text-white'
-                    : 'border-zinc-200 bg-zinc-50/70 text-zinc-800 hover:bg-zinc-100'
-                }`}
-              >
-                <div className="text-xs font-semibold leading-tight truncate">
-                  {preset.label}
-                </div>
-                <div
-                  className={`font-mono text-[10px] tabular-nums mt-0.5 truncate ${
-                    active ? 'text-zinc-300' : 'text-zinc-500'
-                  }`}
-                >
-                  {preset.id === 'device'
-                    ? `${preset.width}×${preset.height} · 全面`
-                    : preset.subLabel}
-                </div>
-              </button>
-            );
-          })}
+      <div className="space-y-2.5">
+        <div>
+          <span className="block text-[11px] font-medium text-zinc-500 mb-1.5">
+            基準サイズ
+          </span>
+          <div className="grid grid-cols-2 gap-1.5">
+            {presets
+              .filter((p) => p.category !== 'manga')
+              .map((preset) => {
+                const active = draft.sizePreset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleSelectPreset(preset)}
+                    className={`min-h-[46px] px-2.5 py-1.5 rounded-xl border text-left transition-colors ${
+                      active
+                        ? 'border-zinc-900 bg-zinc-900 text-white'
+                        : 'border-zinc-200 bg-zinc-50/70 text-zinc-800 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold leading-tight truncate">
+                      {preset.label}
+                    </div>
+                    <div
+                      className={`font-mono text-[10px] tabular-nums mt-0.5 truncate ${
+                        active ? 'text-zinc-300' : 'text-zinc-500'
+                      }`}
+                    >
+                      {preset.id === 'device'
+                        ? `${preset.width}×${preset.height} · 全面`
+                        : preset.subLabel}
+                    </div>
+                  </button>
+                );
+              })}
+          </div>
+        </div>
+
+        <div>
+          <span className="block text-[11px] font-medium text-sky-700 mb-1.5">
+            マンガ原稿・Webtoon プリセット
+          </span>
+          <div className="grid grid-cols-2 gap-1.5">
+            {presets
+              .filter((p) => p.category === 'manga')
+              .map((preset) => {
+                const active = draft.sizePreset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleSelectPreset(preset)}
+                    title={preset.desc}
+                    className={`min-h-[46px] px-2.5 py-1.5 rounded-xl border text-left transition-colors ${
+                      active
+                        ? 'border-sky-600 bg-sky-600 text-white'
+                        : 'border-sky-200/80 bg-sky-50/50 text-zinc-800 hover:bg-sky-50'
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold leading-tight truncate">
+                      {preset.label}
+                    </div>
+                    <div
+                      className={`font-mono text-[10px] tabular-nums mt-0.5 truncate ${
+                        active ? 'text-sky-100' : 'text-zinc-500'
+                      }`}
+                    >
+                      {preset.subLabel}
+                    </div>
+                  </button>
+                );
+              })}
+          </div>
         </div>
       </div>
 
@@ -508,7 +573,7 @@ export const CanvasSizeResolutionForm: React.FC<
           </span>
         </div>
         <div className="flex items-center gap-1.5">
-          <div className="flex-1 grid grid-cols-5 gap-1 p-1 rounded-xl bg-zinc-100">
+          <div className="flex-1 grid grid-cols-6 gap-1 p-1 rounded-xl bg-zinc-100">
             {DPI_PRESETS.map((presetDpi) => {
               const active = draft.dpi === presetDpi;
               return (

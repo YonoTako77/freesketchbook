@@ -16,9 +16,11 @@ import {
   Droplets,
   Eraser,
   FileArchive,
+  Film,
   FlipHorizontal2,
   FolderSync,
   Hand,
+  Image as ImageIcon,
   Keyboard,
   Lasso,
   Layers,
@@ -26,6 +28,8 @@ import {
   Maximize2,
   Minus,
   MoreHorizontal,
+  MousePointerClick,
+  Move,
   PaintBucket,
   PanelBottom,
   PanelLeft,
@@ -42,11 +46,13 @@ import {
   Ruler,
   Scaling,
   SquareDashed,
+  Type,
   Undo2,
   Unlock,
   X,
 } from 'lucide-react';
 import {
+  AIRBRUSH_HARDNESS_PRESETS,
   AirbrushMode,
   BRUSH_QUICK_SIZE_PRESETS,
   BRUSH_SIZE_SLIDER_MAX,
@@ -66,10 +72,14 @@ import {
   MAX_HISTORY_LIMIT,
   MIN_BRUSH_SIZE,
   MIN_HISTORY_LIMIT,
+  MoveLayerSettings,
+  MoveSlotTool,
   PRESET_SWATCHES,
   brushSizeToPreviewDotPx,
   brushSizeToSliderPos,
   sliderPosToBrushSize,
+  LayerBlendMode,
+  LayerDropPlacement,
   PenVariant,
   RulerSettings,
   RulerType,
@@ -78,6 +88,9 @@ import {
   SelectionShape,
   ToolType,
   isLayerEditable,
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
+  isMoveSlotTool,
   resolveBoardGridSettings,
 } from '../types/board';
 import {radToDeg} from '../engine/cameraMath';
@@ -89,9 +102,11 @@ import {
   PENCIL_HARDNESS_ORDER,
   PENCIL_HARDNESS_SPECS,
 } from '../engine/pencilEngine';
-import {LayerPanel} from './LayerPanel';
+import {LayerPanel, LayerPanelMangaControls} from './LayerPanel';
 import {GradientToolPanel} from './GradientToolPanel';
+import {HsvColorWheel} from './HsvColorWheel';
 import {PWAInstallButton} from './PWAInstallButton';
+import {RulerManagerPanel} from './RulerManagerPanel';
 import {
   CUSTOM_BRUSH_ENGINE_META,
   CustomBrushFolder,
@@ -135,9 +150,11 @@ interface UnifiedEdgeDockProps {
   activePopover: DockPopover;
   board: BoardRecord;
   activeLayerId: LayerId;
+  selectedLayerIds?: readonly LayerId[];
   activeTool: ToolType;
   lastCreativeTool: CreativeToolType;
   brushSettings: BrushSettings;
+  recentColors?: readonly string[];
   gradientSettings: GradientSettings;
   customGradientPresets: readonly CustomGradientPreset[];
   hasActiveSelection: boolean;
@@ -168,7 +185,14 @@ interface UnifiedEdgeDockProps {
     exportImage: string;
     toggleShortcuts: string;
     toggleLayers: string;
+    toggleColorWindow?: string;
+    flipCanvasViewHorizontal?: string;
+    flipCanvasDataHorizontal?: string;
+    flipLayerDataHorizontal?: string;
   };
+  lastMoveSlotTool?: MoveSlotTool;
+  moveLayerSettings?: MoveLayerSettings;
+  onUpdateMoveLayerSettings?: (partial: Partial<MoveLayerSettings>) => void;
   onChangeDockPosition: (pos: DockPosition) => void;
   onToggleCollapse: () => void;
   onToggleStylusOnly: () => void;
@@ -184,6 +208,7 @@ interface UnifiedEdgeDockProps {
   onSelectDockFolder: (folderId: string) => void;
   onOpenBrushStudio: (mode?: 'editor' | 'organize' | 'import') => void;
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
+  onResetCurrentTool?: () => void;
   onBrushSizePreviewChange?: (active: boolean | 'pulse') => void;
   onUpdateGradientSettings: (patch: Partial<GradientSettings>) => void;
   onSaveCustomGradientPreset: (name: string) => void;
@@ -195,15 +220,42 @@ interface UnifiedEdgeDockProps {
   onChangeSelectionLayerScope: (scope: SelectionLayerScope) => void;
   onToggleSelectionCustomLayer: (id: LayerId) => void;
   onFillWholeViewport: () => void;
-  onSelectLayer: (id: LayerId) => void;
+  onSelectLayer: (
+    id: LayerId,
+    mode?: 'single' | 'toggle' | 'range',
+    orderedDisplayIds?: readonly LayerId[]
+  ) => void;
   onAddLayer: () => void;
-  onDeleteLayer: (id: LayerId) => void;
+  onAddFolder?: () => void;
+  onDuplicateLayer?: (id?: LayerId) => void;
+  onOpenLayerAdjustment?: (kind: 'color' | 'filter') => void;
+  getLayerThumbnail?: (id: LayerId) => string | null;
+  layerThumbVersion?: number;
+  onDeleteLayer: (
+    id: LayerId,
+    mode?: 'delete-subtree' | 'ungroup'
+  ) => void;
   onMoveLayer: (id: LayerId, direction: 'up' | 'down') => void;
   onReorderLayer: (sourceId: LayerId, targetIndex: number) => void;
+  onMoveLayerByDrop?: (
+    movedId: LayerId,
+    targetId: LayerId | null,
+    placement: LayerDropPlacement
+  ) => void;
+  onMoveLayersByDrop?: (
+    movedIds: readonly LayerId[],
+    targetId: LayerId | null,
+    placement: LayerDropPlacement
+  ) => void;
   hasLayerPixels: (id: LayerId) => boolean;
   onToggleLayerVisibility: (id: LayerId) => void;
   onToggleLayerLock: (id: LayerId) => void;
   onChangeLayerOpacity: (id: LayerId, opacity: number) => void;
+  onChangeLayerBlendMode?: (id: LayerId, blendMode: LayerBlendMode) => void;
+  onToggleLayerClip?: (id: LayerId) => void;
+  onToggleLayerAlphaLock?: (id: LayerId) => void;
+  onToggleFolderExpanded?: (id: LayerId) => void;
+  onChangeLayerColorTag?: (id: LayerId, colorTag: string) => void;
   onRenameLayer: (id: LayerId, name: string) => void;
   onClearLayer: (id: LayerId) => void;
   onRequestInsertImage: (id: LayerId) => void;
@@ -217,6 +269,9 @@ interface UnifiedEdgeDockProps {
   onChangeHistoryLimit: (limit: number) => void;
   onZoomStep: (factor: number) => void;
   onRotateStep: (deltaDeg: number) => void;
+  onToggleFlipHorizontal?: () => void;
+  onFlipCanvasDataHorizontal?: () => void;
+  onFlipLayerDataHorizontal?: () => void;
   onResetRotation: () => void;
   onResetView: () => void;
   onOpenBoardDrawer: () => void;
@@ -224,6 +279,20 @@ interface UnifiedEdgeDockProps {
   onOpenExportModal: () => void;
   onOpenShortcutModal: () => void;
   onOpenPressureCurveModal: () => void;
+  isColorWindowOpen?: boolean;
+  onToggleColorWindow?: () => void;
+  isTextModalOpen?: boolean;
+  onOpenTextModal?: () => void;
+  isReferenceWindowOpen?: boolean;
+  onToggleReferenceWindow?: () => void;
+  isNavigatorOpen?: boolean;
+  onToggleNavigator?: () => void;
+  isTimelapseRecording?: boolean;
+  timelapseFrameCount?: number;
+  onOpenTimelapseModal?: () => void;
+  mangaControls?: LayerPanelMangaControls;
+  onOpenDrawingGuideModal?: (initialMode: 'grid' | 'proportion') => void;
+  onNotify?: (message: string) => void;
 }
 
 const AirbrushIcon: React.FC<{className?: string}> = ({className}) => (
@@ -441,6 +510,13 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   sketchbookPager,
   onMergeLayerDown,
   onPasteFromOsClipboard,
+  isTextModalOpen = false,
+  onOpenTextModal,
+  isReferenceWindowOpen = false,
+  onToggleReferenceWindow,
+  isNavigatorOpen = false,
+  onToggleNavigator,
+  onNotify,
   dockPosition,
   isCollapsed,
   isActivelyDrawing,
@@ -449,9 +525,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   activePopover,
   board,
   activeLayerId,
+  selectedLayerIds,
   activeTool,
   lastCreativeTool,
   brushSettings,
+  recentColors = [],
   gradientSettings,
   customGradientPresets,
   hasActiveSelection,
@@ -487,6 +565,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onSelectDockFolder,
   onOpenBrushStudio,
   onUpdateBrushSettings,
+  onResetCurrentTool,
   onBrushSizePreviewChange,
   onUpdateGradientSettings,
   onSaveCustomGradientPreset,
@@ -498,13 +577,25 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onFillWholeViewport,
   onSelectLayer,
   onAddLayer,
+  onAddFolder,
+  onDuplicateLayer,
+  onOpenLayerAdjustment,
+  getLayerThumbnail,
+  layerThumbVersion,
   onDeleteLayer,
   onMoveLayer,
   onReorderLayer,
+  onMoveLayerByDrop,
+  onMoveLayersByDrop,
   hasLayerPixels,
   onToggleLayerVisibility,
   onToggleLayerLock,
   onChangeLayerOpacity,
+  onChangeLayerBlendMode,
+  onToggleLayerClip,
+  onToggleLayerAlphaLock,
+  onToggleFolderExpanded,
+  onChangeLayerColorTag,
   onRenameLayer,
   onClearLayer,
   onRequestInsertImage,
@@ -518,6 +609,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onChangeHistoryLimit,
   onZoomStep,
   onRotateStep,
+  onToggleFlipHorizontal,
+  onFlipCanvasDataHorizontal,
+  onFlipLayerDataHorizontal,
   onResetRotation,
   onResetView,
   onOpenBoardDrawer,
@@ -525,6 +619,16 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onOpenExportModal,
   onOpenShortcutModal,
   onOpenPressureCurveModal,
+  isColorWindowOpen = false,
+  onToggleColorWindow,
+  isTimelapseRecording,
+  timelapseFrameCount,
+  onOpenTimelapseModal,
+  mangaControls,
+  onOpenDrawingGuideModal,
+  lastMoveSlotTool = 'hand',
+  moveLayerSettings = {autoSelectOnTouch: false, selectParentFolder: false},
+  onUpdateMoveLayerSettings,
 }) => {
   const pointerTriggeredHistoryRef = useRef<'undo' | 'redo' | null>(null);
   const isVertical = dockPosition === 'left' || dockPosition === 'right';
@@ -555,6 +659,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const isEyedropper = activeTool === 'eyedropper';
   const isEraser = activeTool === 'eraser';
   const isSelectTool = activeTool === 'select';
+  const isMoveTool = isMoveSlotTool(activeTool);
+  const displayedMoveSlotTool: MoveSlotTool = isMoveTool
+    ? activeTool
+    : lastMoveSlotTool;
 
   // Local empty-state view flags when the user opens the Custom slot/tab with 0 registered brushes
   const [customCreativeEmptyView, setCustomCreativeEmptyView] = useState(false);
@@ -661,19 +769,19 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     !isCustomEmptyView &&
     activeTool !== 'fill' &&
     !isGradientTool &&
-    activeTool !== 'hand' &&
+    !isMoveTool &&
     !isEyedropper &&
     !isSelectTool;
   const showOpacity =
     !isCustomEmptyView &&
-    activeTool !== 'hand' &&
+    !isMoveTool &&
     !isGradientTool &&
     !isEyedropper &&
     !isSelectTool;
   const showColor =
     !isCustomEmptyView &&
     activeTool !== 'eraser' &&
-    activeTool !== 'hand' &&
+    !isMoveTool &&
     !isEyedropper &&
     !isSelectTool &&
     !isAirbrushBlur;
@@ -724,7 +832,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
     return (
       <div
+        data-ui-overlay="true"
         onPointerDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
         className={`fixed z-[34] transition-opacity duration-150 ${collapsedPosClass[dockPosition]} ${fadeClass}`}
       >
         <button
@@ -798,21 +908,23 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     ? `スポイト (${shortcutHints.tools.eyedropper} でカーソル下を即取得)`
     : 'スポイト';
 
-  const hasVisiblePopover =
-    !isActivelyDrawing &&
-    activePopover !== null &&
-    !(activePopover === 'tool' && activeTool === 'hand');
+  const hasVisiblePopover = !isActivelyDrawing && activePopover !== null;
 
   return (
     <>
-      {/* Transparent Outside-Click Dismiss Backdrop (prevents accidental canvas draw/fill on dismiss) */}
+      {/* Transparent Outside-Click Dismiss Backdrop (prevents accidental canvas draw/fill/zoom on dismiss) */}
       {hasVisiblePopover && (
         <div
           aria-hidden="true"
+          data-ui-overlay="true"
           onPointerDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
             onSetActivePopover(null);
+          }}
+          onWheel={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
           }}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -826,11 +938,187 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
       {/* Single Contextual Popover (At Most 1 Open Adjacent to Active Edge) */}
       {hasVisiblePopover && (
         <div
+          data-ui-overlay="true"
           onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
           className={`fixed z-[32] ${popoverAnchorClass[dockPosition]}`}
         >
+          {/* 1a) Move / Layer Move / Auto-Select Layer Slot Popover */}
+          {activePopover === 'tool' && isMoveTool && (
+            <div className="w-[min(308px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] flex flex-col overflow-hidden rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 text-zinc-900">
+              <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-100 bg-white/96">
+                <span className="text-xs font-semibold text-zinc-900">
+                  移動・自動選択ツール
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSetActivePopover(null)}
+                  aria-label="閉じる"
+                  className="w-7 h-7 flex items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="p-3 space-y-2.5 overflow-y-auto">
+                <div className="grid grid-cols-1 gap-1.5">
+                  {(
+                    [
+                      {
+                        id: 'hand' as MoveSlotTool,
+                        label: 'キャンバス移動',
+                        desc: '表示位置をパン移動（描画データは変更しません）',
+                        icon: Hand,
+                        hint: shortcutHints.tools.hand,
+                      },
+                      {
+                        id: 'moveLayer' as MoveSlotTool,
+                        label: 'レイヤー移動',
+                        desc: '選択レイヤー／複数／フォルダ配下を移動（Shift軸固定・矢印1px/10px）',
+                        icon: Move,
+                        hint: shortcutHints.tools.moveLayer,
+                      },
+                      {
+                        id: 'autoSelectLayer' as MoveSlotTool,
+                        label: 'レイヤー自動選択',
+                        desc: 'タッチ位置の可視レイヤーを自動アクティブ化（細線4px近傍対応）',
+                        icon: MousePointerClick,
+                        hint: shortcutHints.tools.autoSelectLayer,
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const Icon = item.icon;
+                    const active = activeTool === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => onSelectTool(item.id, true)}
+                        className={`w-full text-left px-3 py-2.5 rounded-xl border transition-colors flex items-start gap-2.5 ${
+                          active
+                            ? 'bg-zinc-900 text-white border-zinc-900 shadow-xs'
+                            : 'bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-50 hover:border-zinc-300'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0 mt-0.5" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold">
+                              {item.label}
+                            </span>
+                            {item.hint && (
+                              <span
+                                className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
+                                  active
+                                    ? 'bg-white/15 text-zinc-200'
+                                    : 'bg-zinc-100 text-zinc-500'
+                                }`}
+                              >
+                                {item.hint}
+                              </span>
+                            )}
+                          </div>
+                          <p
+                            className={`text-[10.5px] mt-0.5 leading-snug ${
+                              active ? 'text-zinc-300' : 'text-zinc-500'
+                            }`}
+                          >
+                            {item.desc}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Options for Layer Move & Auto-Select */}
+                {(activeTool === 'moveLayer' ||
+                  activeTool === 'autoSelectLayer') &&
+                  onUpdateMoveLayerSettings && (
+                    <div className="pt-2 border-t border-zinc-100 space-y-1.5">
+                      <div className="text-[11px] font-semibold text-zinc-500">
+                        選択・移動オプション
+                      </div>
+                      {activeTool === 'moveLayer' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateMoveLayerSettings({
+                              autoSelectOnTouch:
+                                !moveLayerSettings.autoSelectOnTouch,
+                            })
+                          }
+                          aria-pressed={moveLayerSettings.autoSelectOnTouch}
+                          className={`w-full min-h-[36px] px-3 py-1.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
+                            moveLayerSettings.autoSelectOnTouch
+                              ? 'bg-sky-50 border-sky-300 text-sky-900'
+                              : 'bg-white border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[11.5px] font-medium">
+                              タッチで自動選択
+                            </div>
+                            <div className="text-[10px] text-zinc-500 leading-tight">
+                              ドラッグ開始位置の可視レイヤーを選んで移動
+                            </div>
+                          </div>
+                          <span
+                            className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                              moveLayerSettings.autoSelectOnTouch
+                                ? 'bg-sky-600 border-sky-600 text-white'
+                                : 'border-zinc-300 bg-white'
+                            }`}
+                          >
+                            {moveLayerSettings.autoSelectOnTouch && (
+                              <Check className="w-3 h-3" />
+                            )}
+                          </span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateMoveLayerSettings({
+                            selectParentFolder:
+                              !moveLayerSettings.selectParentFolder,
+                          })
+                        }
+                        aria-pressed={moveLayerSettings.selectParentFolder}
+                        className={`w-full min-h-[36px] px-3 py-1.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
+                          moveLayerSettings.selectParentFolder
+                            ? 'bg-sky-50 border-sky-300 text-sky-900'
+                            : 'bg-white border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[11.5px] font-medium">
+                            親フォルダごと選択
+                          </div>
+                          <div className="text-[10px] text-zinc-500 leading-tight">
+                            フォルダ内の線に触れたとき親フォルダを選択
+                          </div>
+                        </div>
+                        <span
+                          className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                            moveLayerSettings.selectParentFolder
+                              ? 'bg-sky-600 border-sky-600 text-white'
+                              : 'border-zinc-300 bg-white'
+                          }`}
+                        >
+                          {moveLayerSettings.selectParentFolder && (
+                            <Check className="w-3 h-3" />
+                          )}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+              </div>
+            </div>
+          )}
+
           {/* 1) Unified Brush / Color / Fill / Eraser / Eyedropper Settings */}
-          {activePopover === 'tool' && activeTool !== 'hand' && (
+          {activePopover === 'tool' && !isMoveTool && (
             <div className="w-[min(316px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] flex flex-col overflow-hidden rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 text-zinc-900">
               <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-100 bg-white/96">
                 <span className="text-xs font-semibold text-zinc-900 truncate">
@@ -848,14 +1136,30 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                             ? 'スポイトの設定'
                             : `画材・カラー（${activeCreativeMeta.label}）`}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => onSetActivePopover(null)}
-                  aria-label="設定を閉じる"
-                  className="min-w-[40px] min-h-[40px] -mr-1.5 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0 -mr-1.5">
+                  {onResetCurrentTool &&
+                    !activeCustomBrush &&
+                    !isCustomCreativeActive &&
+                    !isCustomEraserActive && (
+                      <button
+                        type="button"
+                        onClick={onResetCurrentTool}
+                        title="このツールの設定を初期値に戻す（描画色は維持）"
+                        className="min-h-[30px] px-2 flex items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-50 text-[11px] font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 transition-colors"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>初期値</span>
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => onSetActivePopover(null)}
+                    aria-label="設定を閉じる"
+                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
               <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 space-y-3.5">
@@ -1399,6 +1703,35 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                           className="studio-slider w-full"
                           aria-label="エアブラシの硬さ"
                         />
+                        <div className="grid grid-cols-4 gap-1 mt-2">
+                          {AIRBRUSH_HARDNESS_PRESETS.map((preset) => {
+                            const active =
+                              Math.abs(
+                                brushSettings.airbrushHardness - preset.value
+                              ) <= 0.03;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() =>
+                                  onUpdateBrushSettings({
+                                    airbrushHardness: preset.value,
+                                  })
+                                }
+                                title={`${preset.label}（硬さ ${Math.round(
+                                  preset.value * 100
+                                )}%）`}
+                                className={`min-h-[30px] px-1 rounded-lg text-[10px] font-medium border transition-colors whitespace-nowrap ${
+                                  active
+                                    ? 'bg-zinc-900 text-white border-zinc-900'
+                                    : 'bg-zinc-50 text-zinc-600 border-zinc-200/80 hover:bg-zinc-100 hover:text-zinc-900'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       {brushSettings.airbrushMode === 'paint' ? (
@@ -1502,25 +1835,78 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     </p>
 
                     {brushSettings.fillMode === 'bucket' && (
-                      <div>
-                        <div className="flex items-center justify-between text-xs mb-1">
-                          <span className="text-zinc-600">色の許容値</span>
-                          <span className="font-mono tabular-nums text-zinc-900">
-                            {brushSettings.fillTolerance}
-                          </span>
+                      <div className="space-y-2.5 pt-1">
+                        <div>
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="text-zinc-600">色の許容値</span>
+                            <span className="font-mono tabular-nums text-zinc-900">
+                              {brushSettings.fillTolerance}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={90}
+                            value={brushSettings.fillTolerance}
+                            onChange={(e) =>
+                              onUpdateBrushSettings({
+                                fillTolerance: Number(e.target.value),
+                              })
+                            }
+                            className="studio-slider w-full"
+                            aria-label="色の許容値"
+                          />
                         </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={90}
-                          value={brushSettings.fillTolerance}
-                          onChange={(e) =>
-                            onUpdateBrushSettings({
-                              fillTolerance: Number(e.target.value),
-                            })
-                          }
-                          className="studio-slider w-full"
-                        />
+
+                        <div>
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="text-zinc-600">隙間閉じ</span>
+                            <span className="font-mono tabular-nums text-zinc-900">
+                              {brushSettings.fillGapClose === 0
+                                ? 'OFF'
+                                : `${brushSettings.fillGapClose}px`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={10}
+                            step={1}
+                            value={brushSettings.fillGapClose}
+                            onChange={(e) =>
+                              onUpdateBrushSettings({
+                                fillGapClose: Number(e.target.value),
+                              })
+                            }
+                            className="studio-slider w-full"
+                            aria-label="隙間閉じ"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="text-zinc-600">領域拡張</span>
+                            <span className="font-mono tabular-nums text-zinc-900">
+                              {brushSettings.fillExpand > 0
+                                ? `+${brushSettings.fillExpand}px`
+                                : `${brushSettings.fillExpand}px`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-3}
+                            max={5}
+                            step={1}
+                            value={brushSettings.fillExpand}
+                            onChange={(e) =>
+                              onUpdateBrushSettings({
+                                fillExpand: Number(e.target.value),
+                              })
+                            }
+                            className="studio-slider w-full"
+                            aria-label="領域拡張"
+                          />
+                        </div>
                       </div>
                     )}
 
@@ -1629,15 +2015,20 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                       {selectionLayerScope === 'custom' && (
                         <div className="space-y-1 max-h-[220px] overflow-y-auto pr-0.5">
                           {[...board.layers].reverse().map((layer) => {
-                            const editable = isLayerEditable(layer);
+                            const editable = isLayerEditable(
+                              layer,
+                              board.layers
+                            );
                             const checked =
                               editable &&
                               selectionCustomLayerIds.includes(layer.id);
-                            const statusText = !layer.visible
-                              ? '非表示'
-                              : layer.locked
-                                ? 'ロック中'
-                                : null;
+                            const statusText = layer.isFolder
+                              ? 'フォルダ'
+                              : !isLayerEffectivelyVisible(layer, board.layers)
+                                ? '非表示'
+                                : isLayerEffectivelyLocked(layer, board.layers)
+                                  ? 'ロック中'
+                                  : null;
                             return (
                               <button
                                 key={layer.id}
@@ -2221,10 +2612,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 )}
 
                 {showColor && (
-                  <div className="pt-2 border-t border-zinc-100">
-                    <div className="flex items-center justify-between mb-2">
+                  <div className="pt-2.5 border-t border-zinc-100 space-y-3">
+                    <div className="flex items-center justify-between">
                       <span className="text-[11px] font-medium text-zinc-500">
-                        カラー
+                        カラーホイール
                       </span>
                       <label className="flex items-center gap-1.5 text-[11px] font-mono text-zinc-600 cursor-pointer hover:text-zinc-900">
                         <span>{brushSettings.color.toUpperCase()}</span>
@@ -2239,28 +2630,79 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         />
                       </label>
                     </div>
-                    <div className="grid grid-cols-6 gap-2">
-                      {PRESET_SWATCHES.map((swatch) => {
-                        const selected =
-                          brushSettings.color.toLowerCase() ===
-                          swatch.toLowerCase();
-                        return (
-                          <button
-                            key={swatch}
-                            type="button"
-                            onClick={() =>
-                              onUpdateBrushSettings({color: swatch})
-                            }
-                            aria-label={`色 ${swatch}`}
-                            className={`w-9 h-9 rounded-full border transition-transform active:scale-95 ${
-                              selected
-                                ? 'ring-2 ring-offset-2 ring-zinc-900 border-zinc-400 scale-105'
-                                : 'border-zinc-200 hover:scale-105'
-                            }`}
-                            style={{backgroundColor: swatch}}
-                          />
-                        );
-                      })}
+
+                    <div className="flex justify-center py-1 rounded-xl bg-zinc-50/70 border border-zinc-200/60">
+                      <HsvColorWheel
+                        color={brushSettings.color}
+                        onChange={(hex) => onUpdateBrushSettings({color: hex})}
+                        size={168}
+                      />
+                    </div>
+
+                    {recentColors.length > 0 && (
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <span className="text-[10px] font-medium text-zinc-500">
+                            最近使った色
+                          </span>
+                          <span className="text-[10px] font-mono text-zinc-400">
+                            {recentColors.length}/12
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-6 gap-1.5">
+                          {recentColors.map((swatch) => {
+                            const selected =
+                              brushSettings.color.toLowerCase() ===
+                              swatch.toLowerCase();
+                            return (
+                              <button
+                                key={swatch}
+                                type="button"
+                                onClick={() =>
+                                  onUpdateBrushSettings({color: swatch})
+                                }
+                                title={swatch.toUpperCase()}
+                                aria-label={`最近使った色 ${swatch}`}
+                                className={`w-8 h-8 rounded-lg border transition-transform active:scale-95 ${
+                                  selected
+                                    ? 'ring-2 ring-offset-1 ring-zinc-900 border-zinc-400 scale-105'
+                                    : 'border-zinc-200 hover:scale-105'
+                                }`}
+                                style={{backgroundColor: swatch}}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <span className="block text-[10px] font-medium text-zinc-500 mb-1.5">
+                        基本スウォッチ
+                      </span>
+                      <div className="grid grid-cols-6 gap-2">
+                        {PRESET_SWATCHES.map((swatch) => {
+                          const selected =
+                            brushSettings.color.toLowerCase() ===
+                            swatch.toLowerCase();
+                          return (
+                            <button
+                              key={swatch}
+                              type="button"
+                              onClick={() =>
+                                onUpdateBrushSettings({color: swatch})
+                              }
+                              aria-label={`色 ${swatch}`}
+                              className={`w-9 h-9 rounded-full border transition-transform active:scale-95 ${
+                                selected
+                                  ? 'ring-2 ring-offset-2 ring-zinc-900 border-zinc-400 scale-105'
+                                  : 'border-zinc-200 hover:scale-105'
+                              }`}
+                              style={{backgroundColor: swatch}}
+                            />
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -2273,17 +2715,30 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             <LayerPanel
               layers={board.layers}
               activeLayerId={activeLayerId}
+              selectedLayerIds={selectedLayerIds}
               backgroundColor={board.backgroundColor}
               grid={resolveBoardGridSettings(board.grid)}
               onSelectLayer={onSelectLayer}
               onAddLayer={onAddLayer}
+              onAddFolder={onAddFolder}
+              onDuplicateLayer={onDuplicateLayer}
+              onOpenAdjustment={onOpenLayerAdjustment}
+              getLayerThumbnail={getLayerThumbnail}
+              layerThumbVersion={layerThumbVersion}
               onDeleteLayer={onDeleteLayer}
               onMoveLayer={onMoveLayer}
               onReorderLayer={onReorderLayer}
+              onMoveLayerByDrop={onMoveLayerByDrop}
+              onMoveLayersByDrop={onMoveLayersByDrop}
               hasLayerPixels={hasLayerPixels}
               onToggleVisibility={onToggleLayerVisibility}
               onToggleLock={onToggleLayerLock}
               onChangeOpacity={onChangeLayerOpacity}
+              onChangeBlendMode={onChangeLayerBlendMode}
+              onToggleClip={onToggleLayerClip}
+              onToggleAlphaLock={onToggleLayerAlphaLock}
+              onToggleFolderExpanded={onToggleFolderExpanded}
+              onChangeColorTag={onChangeLayerColorTag}
               onRenameLayer={onRenameLayer}
               onClearLayer={onClearLayer}
               onRequestInsertImage={onRequestInsertImage}
@@ -2293,427 +2748,28 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               maxLayers={maxLayers}
               memoryAdvisory={memoryAdvisory}
               onMergeLayerDown={onMergeLayerDown}
+              onFlipLayerHorizontal={onFlipLayerDataHorizontal}
+              mangaControls={mangaControls}
+              onOpenDrawingGuideModal={onOpenDrawingGuideModal}
               onClose={() => onSetActivePopover(null)}
             />
           )}
 
-          {/* 2b) Canvas Rulers (4 Types) & Hold-Key Straight-Line Settings */}
+          {/* 2b) Multi-Ruler Manager, Folder Tree, Perspective EL & Templates */}
           {activePopover === 'ruler' && (
-            <div className="w-[min(320px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] flex flex-col overflow-hidden rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 text-zinc-900">
-              <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-100 bg-white/96">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Ruler className="w-4 h-4 text-zinc-700 shrink-0" />
-                  <span className="text-xs font-semibold text-zinc-900 truncate">
-                    定規・直線描画
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onSetActivePopover(null)}
-                  aria-label="定規設定を閉じる"
-                  className="min-w-[40px] min-h-[40px] -mr-1.5 flex items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 space-y-3.5">
-                {/* Master ON/OFF & Lock Row */}
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    aria-pressed={rulerSettings.enabled}
-                    onClick={() => {
-                      const willEnable = !rulerSettings.enabled;
-                      if (willEnable && !rulerSettings.initializedOnCanvas) {
-                        onCenterRulerOnViewport();
-                      }
-                      onUpdateRulerSettings((prev) => ({
-                        ...prev,
-                        enabled: !prev.enabled,
-                        initializedOnCanvas: true,
-                      }));
-                    }}
-                    className={`flex-1 min-h-[38px] px-3 rounded-xl text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                      rulerSettings.enabled
-                        ? 'bg-blue-600 text-white hover:bg-blue-700'
-                        : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200/80'
-                    }`}
-                  >
-                    <Ruler className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      {rulerSettings.enabled ? '定規 ON' : '定規 OFF'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={!rulerSettings.enabled}
-                    aria-pressed={rulerSettings.locked}
-                    onClick={() =>
-                      onUpdateRulerSettings((prev) => ({
-                        ...prev,
-                        locked: !prev.locked,
-                      }))
-                    }
-                    title={
-                      rulerSettings.locked
-                        ? '定規ハンドルをロック解除'
-                        : '誤操作防止のため定規ハンドルをロック'
-                    }
-                    className={`min-h-[38px] px-3 rounded-xl border text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40 ${
-                      rulerSettings.locked
-                        ? 'border-zinc-900 bg-zinc-900 text-white'
-                        : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
-                    }`}
-                  >
-                    {rulerSettings.locked ? (
-                      <Lock className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <Unlock className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                    <span>{rulerSettings.locked ? 'ロック中' : 'ロック'}</span>
-                  </button>
-                </div>
-
-                {/* 4-Way Ruler Type Selector */}
-                <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-zinc-100">
-                  {(
-                    [
-                      {id: 'line', label: '直線'},
-                      {id: 'parallel', label: '平行線'},
-                      {id: 'ellipse', label: '円・楕円'},
-                      {id: 'symmetry', label: '対称'},
-                    ] as ReadonlyArray<{id: RulerType; label: string}>
-                  ).map((item) => {
-                    const active = rulerSettings.type === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => {
-                          if (!rulerSettings.initializedOnCanvas) {
-                            onCenterRulerOnViewport();
-                          }
-                          onUpdateRulerSettings((prev) => ({
-                            ...prev,
-                            type: item.id,
-                            enabled: true,
-                            initializedOnCanvas: true,
-                            // Default symmetry axis to vertical (90°) when switching from horizontal 0°
-                            angleRad:
-                              item.id === 'symmetry' &&
-                              prev.type !== 'symmetry' &&
-                              Math.abs(prev.angleRad) < 0.001
-                                ? Math.PI * 0.5
-                                : prev.angleRad,
-                          }));
-                        }}
-                        className={`min-h-[36px] px-1.5 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
-                          active
-                            ? 'bg-white text-zinc-900 shadow-xs font-semibold'
-                            : 'text-zinc-600 hover:text-zinc-900'
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Contextual Controls for Active Ruler Type */}
-                <div className="space-y-2.5">
-                  {(rulerSettings.type === 'line' ||
-                    rulerSettings.type === 'parallel') && (
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-[11px] text-zinc-500">
-                        <span>角度プリセット</span>
-                        <span className="font-mono tabular-nums text-zinc-800 font-medium">
-                          {(
-                            (((rulerSettings.angleRad * 180) / Math.PI) % 360 +
-                              360) %
-                            360
-                          ).toFixed(1)}
-                          °
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {[0, 45, 90, 135].map((deg) => (
-                          <button
-                            key={deg}
-                            type="button"
-                            onClick={() =>
-                              onUpdateRulerSettings((prev) => ({
-                                ...prev,
-                                angleRad: (deg * Math.PI) / 180,
-                              }))
-                            }
-                            className="min-h-[34px] rounded-lg border border-zinc-200 bg-white text-xs font-mono tabular-nums text-zinc-700 hover:bg-zinc-100 transition-colors"
-                          >
-                            {deg}°
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {rulerSettings.type === 'ellipse' && (
-                    <div className="space-y-2">
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          aria-pressed={rulerSettings.ellipseLockCircle}
-                          onClick={() =>
-                            onUpdateRulerSettings((prev) => {
-                              const nextLock = !prev.ellipseLockCircle;
-                              return {
-                                ...prev,
-                                ellipseLockCircle: nextLock,
-                                ellipseRy: nextLock
-                                  ? prev.ellipseRx
-                                  : prev.ellipseRy,
-                              };
-                            })
-                          }
-                          className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                            rulerSettings.ellipseLockCircle
-                              ? 'border-zinc-900 bg-zinc-900 text-white'
-                              : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
-                          }`}
-                        >
-                          <Circle className="w-3.5 h-3.5 shrink-0" />
-                          <span>正円固定 (1:1)</span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={rulerSettings.ellipseConcentric}
-                          onClick={() =>
-                            onUpdateRulerSettings((prev) => ({
-                              ...prev,
-                              ellipseConcentric: !prev.ellipseConcentric,
-                            }))
-                          }
-                          className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                            rulerSettings.ellipseConcentric
-                              ? 'border-zinc-900 bg-zinc-900 text-white'
-                              : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
-                          }`}
-                        >
-                          <span>同心円モード</span>
-                        </button>
-                      </div>
-                      <p className="text-[11px] text-zinc-500 leading-relaxed">
-                        {rulerSettings.ellipseConcentric
-                          ? '描き始めた位置の半径で同心円（楕円）を描画します。'
-                          : 'ガイド周上になぞって描画します。ハンドルで縦横比・回転を調整できます。'}
-                      </p>
-                    </div>
-                  )}
-
-                  {rulerSettings.type === 'symmetry' && (
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-[11px] text-zinc-500">
-                        <span>対称数</span>
-                        <span className="font-mono tabular-nums text-zinc-700">
-                          {rulerSettings.symmetryCount === 2
-                            ? '2（左右/軸対称）'
-                            : `${rulerSettings.symmetryCount} 分割`}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-6 gap-1">
-                        {SYMMETRY_COUNT_OPTIONS.map((cnt) => (
-                          <button
-                            key={cnt}
-                            type="button"
-                            aria-pressed={rulerSettings.symmetryCount === cnt}
-                            onClick={() =>
-                              onUpdateRulerSettings((prev) => ({
-                                ...prev,
-                                symmetryCount: cnt,
-                              }))
-                            }
-                            className={`min-h-[34px] rounded-lg border text-xs font-mono tabular-nums font-medium transition-colors ${
-                              rulerSettings.symmetryCount === cnt
-                                ? 'border-zinc-900 bg-zinc-900 text-white'
-                                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
-                            }`}
-                          >
-                            {cnt}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        {rulerSettings.symmetryCount >= 3 && (
-                          <button
-                            type="button"
-                            aria-pressed={rulerSettings.symmetryMirror}
-                            onClick={() =>
-                              onUpdateRulerSettings((prev) => ({
-                                ...prev,
-                                symmetryMirror: !prev.symmetryMirror,
-                              }))
-                            }
-                            className={`flex-1 min-h-[34px] px-2.5 rounded-lg border text-[11px] font-medium transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
-                              rulerSettings.symmetryMirror
-                                ? 'border-zinc-900 bg-zinc-900 text-white'
-                                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
-                            }`}
-                          >
-                            <FlipHorizontal2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>鏡像反転（万華鏡）</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRulerSettings((prev) => ({
-                              ...prev,
-                              angleRad: Math.PI * 0.5,
-                            }))
-                          }
-                          className="min-h-[34px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap"
-                        >
-                          垂直
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRulerSettings((prev) => ({
-                              ...prev,
-                              angleRad: 0,
-                            }))
-                          }
-                          className="min-h-[34px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap"
-                        >
-                          水平
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Common Ruler Options: 15° Snap + Recenter */}
-                  <div className="flex items-center gap-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      aria-pressed={rulerSettings.angleSnap15}
-                      onClick={() =>
-                        onUpdateRulerSettings((prev) => ({
-                          ...prev,
-                          angleSnap15: !prev.angleSnap15,
-                        }))
-                      }
-                      className={`flex-1 min-h-[34px] px-2.5 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        rulerSettings.angleSnap15
-                          ? 'border-zinc-900 bg-zinc-900 text-white'
-                          : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
-                      }`}
-                    >
-                      回転15°スナップ {rulerSettings.angleSnap15 ? 'ON' : 'OFF'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onCenterRulerOnViewport}
-                      className="min-h-[34px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 transition-colors flex items-center gap-1 whitespace-nowrap shrink-0"
-                    >
-                      <Crosshair className="w-3.5 h-3.5 shrink-0" />
-                      <span>中央へ戻す</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Hold-Key Straight-Line Drawing Settings */}
-                <div className="pt-3 border-t border-zinc-100 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-zinc-900">
-                        キー長押し直線描画
-                      </div>
-                      <div className="text-[11px] text-zinc-500 mt-0.5">
-                        現在キー:{' '}
-                        <span className="font-mono text-zinc-800 font-medium">
-                          {straightLineShortcutLabel}
-                        </span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSetActivePopover(null);
-                        onOpenShortcutModal();
-                      }}
-                      className="min-h-[32px] px-2.5 rounded-lg border border-zinc-200 bg-white text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      キー変更
-                    </button>
-                  </div>
-
-                  {/* Mode Switcher: Preview Commit vs Realtime Trace */}
-                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-100">
-                    <button
-                      type="button"
-                      aria-pressed={
-                        rulerSettings.straightLineMode === 'preview'
-                      }
-                      onClick={() =>
-                        onUpdateRulerSettings((prev) => ({
-                          ...prev,
-                          straightLineMode: 'preview',
-                        }))
-                      }
-                      className={`min-h-[34px] px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        rulerSettings.straightLineMode === 'preview'
-                          ? 'bg-white text-zinc-900 shadow-xs font-semibold'
-                          : 'text-zinc-600 hover:text-zinc-900'
-                      }`}
-                    >
-                      プレビュー確定
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={
-                        rulerSettings.straightLineMode === 'realtime'
-                      }
-                      onClick={() =>
-                        onUpdateRulerSettings((prev) => ({
-                          ...prev,
-                          straightLineMode: 'realtime',
-                        }))
-                      }
-                      className={`min-h-[34px] px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        rulerSettings.straightLineMode === 'realtime'
-                          ? 'bg-white text-zinc-900 shadow-xs font-semibold'
-                          : 'text-zinc-600 hover:text-zinc-900'
-                      }`}
-                    >
-                      リアルタイムなぞり
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    aria-pressed={rulerSettings.straightLineAngleSnap15}
-                    onClick={() =>
-                      onUpdateRulerSettings((prev) => ({
-                        ...prev,
-                        straightLineAngleSnap15: !prev.straightLineAngleSnap15,
-                      }))
-                    }
-                    className={`w-full min-h-[34px] px-3 rounded-lg border text-[11px] font-medium transition-colors flex items-center justify-between whitespace-nowrap ${
-                      rulerSettings.straightLineAngleSnap15
-                        ? 'border-zinc-900 bg-zinc-900 text-white'
-                        : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100'
-                    }`}
-                  >
-                    <span>長押し直線の15°角度スナップ</span>
-                    <span className="font-mono">
-                      {rulerSettings.straightLineAngleSnap15 ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            </div>
+            <RulerManagerPanel
+              rulerSettings={rulerSettings}
+              pageWidth={sketchbookPager?.pageWidth ?? 1920}
+              pageHeight={sketchbookPager?.pageHeight ?? 1080}
+              viewportCenterWorld={{x: camera.x, y: camera.y}}
+              viewportZoom={camera.zoom}
+              straightLineShortcutLabel={straightLineShortcutLabel}
+              onUpdateRulerSettings={onUpdateRulerSettings}
+              onCenterRulerOnViewport={onCenterRulerOnViewport}
+              onOpenShortcutModal={onOpenShortcutModal}
+              onNotify={onNotify}
+              onClose={() => onSetActivePopover(null)}
+            />
           )}
 
           {/* 3) Integrated Menu: Camera Zoom/Rotate + Boards + Export + Dock Edge + Shortcuts + PWA */}
@@ -2828,6 +2884,78 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   </button>
                 </div>
 
+                {onToggleFlipHorizontal && (
+                  <button
+                    type="button"
+                    onClick={onToggleFlipHorizontal}
+                    aria-pressed={Boolean(camera.flipHorizontal)}
+                    className={`w-full min-h-[36px] px-3 flex items-center justify-between rounded-xl text-[11px] font-medium border transition-colors ${
+                      camera.flipHorizontal
+                        ? 'bg-zinc-900 text-white border-zinc-900'
+                        : 'bg-white text-zinc-700 border-zinc-200 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <FlipHorizontal2 className="w-3.5 h-3.5" />
+                      <span>
+                        {camera.flipHorizontal
+                          ? '左右反転プレビュー（ON）'
+                          : '左右反転プレビュー'}
+                      </span>
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] ${
+                        camera.flipHorizontal
+                          ? 'text-zinc-300'
+                          : 'text-zinc-400'
+                      }`}
+                    >
+                      {shortcutHints.flipCanvasViewHorizontal || 'Shift+H'}
+                    </span>
+                  </button>
+                )}
+
+                {(onFlipCanvasDataHorizontal || onFlipLayerDataHorizontal) && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {onFlipCanvasDataHorizontal && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onFlipCanvasDataHorizontal();
+                          onSetActivePopover(null);
+                        }}
+                        title={
+                          shortcutHints.flipCanvasDataHorizontal
+                            ? `キャンバス全体の描画データを左右反転 (${shortcutHints.flipCanvasDataHorizontal})`
+                            : 'キャンバス全体の描画データを左右反転（1ステップUndo対応）'
+                        }
+                        className="min-h-[34px] px-2 flex items-center justify-center gap-1 rounded-xl border border-zinc-200 bg-white text-[10.5px] font-medium text-zinc-700 hover:bg-zinc-100 transition-colors"
+                      >
+                        <FlipHorizontal2 className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">全体を左右反転</span>
+                      </button>
+                    )}
+                    {onFlipLayerDataHorizontal && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onFlipLayerDataHorizontal();
+                          onSetActivePopover(null);
+                        }}
+                        title={
+                          shortcutHints.flipLayerDataHorizontal
+                            ? `選択レイヤー／フォルダの描画データを左右反転 (${shortcutHints.flipLayerDataHorizontal})`
+                            : '選択レイヤー／フォルダの描画データを左右反転（1ステップUndo対応）'
+                        }
+                        className="min-h-[34px] px-2 flex items-center justify-center gap-1 rounded-xl border border-zinc-200 bg-white text-[10.5px] font-medium text-zinc-700 hover:bg-zinc-100 transition-colors"
+                      >
+                        <FlipHorizontal2 className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">選択層を反転</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={onResetView}
@@ -2856,6 +2984,37 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     {shortcutHints.exportImage}
                   </span>
                 </button>
+
+                {onOpenTimelapseModal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetActivePopover(null);
+                      onOpenTimelapseModal();
+                    }}
+                    className="w-full min-h-[38px] px-3 flex items-center justify-between gap-2 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Film
+                        className={`w-4 h-4 shrink-0 ${
+                          isTimelapseRecording ? 'text-red-600' : 'text-zinc-600'
+                        }`}
+                      />
+                      <span className="truncate">タイムラプス</span>
+                    </span>
+                    <span
+                      className={`text-[10px] font-medium tabular-nums shrink-0 ${
+                        isTimelapseRecording ? 'text-red-600' : 'text-zinc-400'
+                      }`}
+                    >
+                      {isTimelapseRecording
+                        ? `記録中 · ${timelapseFrameCount ?? 0}枚`
+                        : timelapseFrameCount && timelapseFrameCount > 0
+                          ? `停止 · ${timelapseFrameCount}枚`
+                          : 'OFF'}
+                    </span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -3074,7 +3233,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
       {/* Zero-Scroll Unified Edge Dock (Top / Bottom / Left / Right) */}
       <nav
         aria-label="統合ツールバー"
+        data-ui-overlay="true"
         onPointerDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
         className={`fixed z-[34] transition-opacity duration-150 ${dockAnchorClass[dockPosition]} ${fadeClass}`}
       >
         <div
@@ -3167,6 +3328,45 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             />
           </button>
 
+          {/* 2b. Independent Floating Color Picker Window Toggle (between 画材 and スポイト) */}
+          {onToggleColorWindow && (
+            <button
+              type="button"
+              onClick={onToggleColorWindow}
+              title={
+                shortcutHints.toggleColorWindow
+                  ? `カラー小窓を開閉 (${shortcutHints.toggleColorWindow})`
+                  : 'カラー小窓を開閉 (Shift+Cmd/Ctrl+C)'
+              }
+              aria-label="カラー小窓を開閉"
+              aria-pressed={isColorWindowOpen}
+              className={`${
+                isVertical
+                  ? 'w-[42px] h-[40px]'
+                  : isTouchDevice
+                    ? 'w-[31px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                    : 'w-[35px] h-[40px] sm:w-[42px] sm:h-[42px]'
+              } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
+                isColorWindowOpen
+                  ? 'bg-blue-600 text-white shadow-xs hover:bg-blue-700'
+                  : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`w-[18px] h-[18px] rounded-full border-2 shadow-xs shrink-0 ${
+                  isColorWindowOpen
+                    ? 'border-white ring-1 ring-white/40'
+                    : 'border-zinc-300 ring-1 ring-black/10'
+                }`}
+                style={{backgroundColor: brushSettings.color}}
+              />
+              <span className="hidden sm:block text-[9px] leading-none mt-1 font-medium whitespace-nowrap">
+                カラー
+              </span>
+            </button>
+          )}
+
           {/* 3. Eyedropper */}
           <button
             type="button"
@@ -3243,34 +3443,71 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             </span>
           </button>
 
-          {/* 5. Hand Pan */}
-          <button
-            type="button"
-            onClick={() => onSelectTool('hand')}
-            title={
-              shortcutHints.tools.hand
-                ? `移動 (${shortcutHints.tools.hand})`
-                : '移動'
-            }
-            aria-label="移動"
-            aria-pressed={activeTool === 'hand'}
-            className={`${
-              isVertical
-                ? 'w-[42px] h-[40px]'
-                : isTouchDevice
-                  ? 'w-[30px] h-[40px] sm:w-[42px] sm:h-[42px]'
-                  : 'w-[34px] h-[40px] sm:w-[42px] sm:h-[42px]'
-            } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
-              activeTool === 'hand'
-                ? 'bg-zinc-900 text-white shadow-xs'
-                : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
-            }`}
-          >
-            <Hand className="w-[17px] h-[17px]" />
-            <span className="hidden sm:block text-[9px] leading-none mt-1 font-medium whitespace-nowrap">
-              移動
-            </span>
-          </button>
+          {/* 5. Move Slot (Canvas Pan H / Layer Move V / Auto-Select Layer K) */}
+          {(() => {
+            const MoveIcon =
+              displayedMoveSlotTool === 'moveLayer'
+                ? Move
+                : displayedMoveSlotTool === 'autoSelectLayer'
+                  ? MousePointerClick
+                  : Hand;
+            const moveLabel =
+              displayedMoveSlotTool === 'moveLayer'
+                ? '層移動'
+                : displayedMoveSlotTool === 'autoSelectLayer'
+                  ? '自動選択'
+                  : '移動';
+            const moveFullTitle =
+              displayedMoveSlotTool === 'moveLayer'
+                ? shortcutHints.tools.moveLayer
+                  ? `レイヤー移動 (${shortcutHints.tools.moveLayer}) · 再タップで切替`
+                  : 'レイヤー移動 · 再タップで切替'
+                : displayedMoveSlotTool === 'autoSelectLayer'
+                  ? shortcutHints.tools.autoSelectLayer
+                    ? `レイヤー自動選択 (${shortcutHints.tools.autoSelectLayer}) · 再タップで切替`
+                    : 'レイヤー自動選択 · 再タップで切替'
+                  : shortcutHints.tools.hand
+                    ? `キャンバス移動 (${shortcutHints.tools.hand}) · 再タップでレイヤー移動/自動選択へ切替`
+                    : 'キャンバス移動 · 再タップでレイヤー移動/自動選択へ切替';
+
+            return (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isMoveTool) {
+                    togglePopover('tool');
+                  } else {
+                    onSelectTool(displayedMoveSlotTool);
+                  }
+                }}
+                title={moveFullTitle}
+                aria-label={moveLabel}
+                aria-pressed={isMoveTool}
+                className={`relative ${
+                  isVertical
+                    ? 'w-[42px] h-[40px]'
+                    : isTouchDevice
+                      ? 'w-[30px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                      : 'w-[34px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
+                  isMoveTool
+                    ? 'bg-zinc-900 text-white shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+                }`}
+              >
+                <MoveIcon className="w-[17px] h-[17px]" />
+                <span className="hidden sm:block text-[9px] leading-none mt-1 font-medium whitespace-nowrap">
+                  {moveLabel}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`absolute bottom-1 right-1 w-1 h-1 rounded-full ${
+                    isMoveTool ? 'bg-white/70' : 'bg-zinc-400/70'
+                  }`}
+                />
+              </button>
+            );
+          })()}
 
           {/* 5b. Touch-Device-Only Stylus-Only Mode One-Tap Toggle */}
           {isTouchDevice && (
@@ -3346,6 +3583,99 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               定規
             </span>
           </button>
+
+          {/* 5b. Text Insert Tool Button */}
+          {onOpenTextModal && (
+            <button
+              type="button"
+              onClick={onOpenTextModal}
+              title="テキストを挿入（横書き・縦書き対応）"
+              aria-label="テキストを挿入"
+              aria-pressed={isTextModalOpen}
+              className={`${
+                isVertical
+                  ? 'w-[42px] h-[40px]'
+                  : isTouchDevice
+                    ? 'w-[32px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                    : 'w-[34px] h-[40px] sm:w-[42px] sm:h-[42px]'
+              } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
+                isTextModalOpen
+                  ? 'bg-blue-600 text-white shadow-xs hover:bg-blue-700'
+                  : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+              }`}
+            >
+              <Type className="w-[17px] h-[17px]" />
+              <span
+                className={`${
+                  isVertical ? 'block' : 'hidden sm:block'
+                } text-[9px] leading-none mt-1 font-medium whitespace-nowrap`}
+              >
+                テキスト
+              </span>
+            </button>
+          )}
+
+          {/* 5c. Floating Reference Image Sub-View Toggle */}
+          {onToggleReferenceWindow && (
+            <button
+              type="button"
+              onClick={onToggleReferenceWindow}
+              title="参考画像小窓（ローカル・貼付・直接スポイト対応）"
+              aria-label="参考画像小窓を開閉"
+              aria-pressed={isReferenceWindowOpen}
+              className={`${
+                isVertical
+                  ? 'w-[42px] h-[40px]'
+                  : isTouchDevice
+                    ? 'w-[32px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                    : 'w-[34px] h-[40px] sm:w-[42px] sm:h-[42px]'
+              } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
+                isReferenceWindowOpen
+                  ? 'bg-blue-600 text-white shadow-xs hover:bg-blue-700'
+                  : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+              }`}
+            >
+              <ImageIcon className="w-[17px] h-[17px]" />
+              <span
+                className={`${
+                  isVertical ? 'block' : 'hidden sm:block'
+                } text-[9px] leading-none mt-1 font-medium whitespace-nowrap`}
+              >
+                参考
+              </span>
+            </button>
+          )}
+
+          {/* 5d. Floating Canvas Navigator Sub-View Toggle */}
+          {onToggleNavigator && (
+            <button
+              type="button"
+              onClick={onToggleNavigator}
+              title="ナビゲーター小窓（全体確認・左右反転・明暗確認）"
+              aria-label="ナビゲーター小窓を開閉"
+              aria-pressed={isNavigatorOpen}
+              className={`${
+                isVertical
+                  ? 'w-[42px] h-[40px]'
+                  : isTouchDevice
+                    ? 'w-[32px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                    : 'w-[34px] h-[40px] sm:w-[42px] sm:h-[42px]'
+              } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
+                isNavigatorOpen
+                  ? 'bg-blue-600 text-white shadow-xs hover:bg-blue-700'
+                  : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+              }`}
+            >
+              <Compass className="w-[17px] h-[17px]" />
+              <span
+                className={`${
+                  isVertical ? 'block' : 'hidden sm:block'
+                } text-[9px] leading-none mt-1 font-medium whitespace-nowrap`}
+              >
+                ナビ
+              </span>
+            </button>
+          )}
 
           <div className={dividerClass} />
 

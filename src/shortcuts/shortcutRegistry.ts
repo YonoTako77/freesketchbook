@@ -10,25 +10,45 @@ export type ShortcutActionId =
   | 'toolSelect'
   | 'toolEraser'
   | 'toolHand'
+  | 'toolMoveLayer'
+  | 'toolAutoSelectLayer'
   | 'brushSmaller'
   | 'brushLarger'
+  | 'toggleColorWindow'
   | 'layer1'
   | 'layer2'
   | 'layer3'
   | 'layer4'
   | 'toggleLayers'
+  | 'addLayer'
+  | 'deleteLayer'
+  | 'mergeLayer'
+  | 'clearLayer'
+  | 'duplicateLayer'
+  | 'openLayerAdjustment'
+  | 'openLayerFilter'
+  | 'flipLayerDataHorizontal'
   | 'zoomIn'
   | 'zoomOut'
   | 'rotateLeft'
   | 'rotateRight'
   | 'resetRotation'
   | 'resetView'
+  | 'flipCanvasViewHorizontal'
+  | 'flipCanvasDataHorizontal'
+  | 'toggleNavigator'
+  | 'toggleReferenceWindow'
+  | 'prevPage'
+  | 'nextPage'
+  | 'openPageOverview'
   | 'undo'
   | 'redo'
   | 'copySelection'
   | 'cutSelection'
   | 'pasteSelection'
   | 'deselect'
+  | 'openTextInsert'
+  | 'openTimelapseModal'
   | 'exportImage'
   | 'toggleDock'
   | 'toggleShortcuts';
@@ -64,6 +84,20 @@ export interface ShortcutMeta {
 }
 
 export type ShortcutMap = Record<ShortcutActionId, KeyBinding>;
+
+export const EMPTY_KEY_BINDING: KeyBinding = {
+  code: '',
+  mod: false,
+  shift: false,
+  alt: false,
+};
+
+export function isKeyBindingEmpty(
+  binding: KeyBinding | null | undefined
+): boolean {
+  if (!binding) return true;
+  return !binding.code && (!binding.key || binding.key.length === 0);
+}
 
 const STORAGE_KEY = 'shirobook-shortcuts-v1';
 
@@ -213,6 +247,13 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     defaultBinding: {code: '', key: ']', mod: false, shift: false, alt: false},
   },
   {
+    id: 'toggleColorWindow',
+    category: 'スポイト・ブラシ',
+    label: 'カラー小窓を開閉',
+    description: '独立フローティングカラーウィンドウ（HSV色相環・履歴）を表示／非表示',
+    defaultBinding: {code: 'KeyC', key: 'C', mod: true, shift: true, alt: false},
+  },
+  {
     id: 'toolPen',
     category: '描画ツール',
     label: 'ペン（カスタムブラシ復帰・切替）',
@@ -263,8 +304,22 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
   {
     id: 'toolHand',
     category: '描画ツール',
-    label: '移動ツール',
+    label: 'キャンバス移動（ハンド）',
     defaultBinding: {code: 'KeyH', key: 'H', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'toolMoveLayer',
+    category: '描画ツール',
+    label: 'レイヤー移動ツール',
+    description: '選択中のレイヤー・複数レイヤー・フォルダ配下をドラッグ／矢印キーで移動',
+    defaultBinding: {code: 'KeyV', key: 'V', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'toolAutoSelectLayer',
+    category: '描画ツール',
+    label: 'レイヤー自動選択（タッチ位置）',
+    description: 'クリック／タッチ座標の可視レイヤーを自動アクティブ化',
+    defaultBinding: {code: 'KeyK', key: 'K', mod: false, shift: false, alt: false},
   },
   {
     id: 'layer1',
@@ -295,6 +350,61 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     category: 'レイヤー',
     label: 'レイヤー詳細パネルを開閉',
     defaultBinding: {code: 'KeyL', key: 'L', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'addLayer',
+    category: 'レイヤー',
+    label: '新しいレイヤーを追加',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'deleteLayer',
+    category: 'レイヤー',
+    label: '選択レイヤー／フォルダを削除',
+    description: '選択中の単一／複数レイヤーまたはフォルダを削除（最低1枚保護）',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'mergeLayer',
+    category: 'レイヤー',
+    label: 'レイヤーを結合（下へ／選択／フォルダ結合）',
+    description: '単一は下へ結合、フォルダ・複数選択時は1枚に統合',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'clearLayer',
+    category: 'レイヤー',
+    label: '選択中のレイヤー内容を消去',
+    description: '選択範囲がある場合は範囲内のみ、ない場合は選択レイヤー・フォルダ配下を消去',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'duplicateLayer',
+    category: 'レイヤー',
+    label: 'レイヤー／フォルダを複製',
+    description: '選択中のレイヤー・複数選択・フォルダ構造を一括複製',
+    defaultBinding: {code: 'KeyJ', key: 'J', mod: true, shift: false, alt: false},
+  },
+  {
+    id: 'openLayerAdjustment',
+    category: 'レイヤー',
+    label: 'レイヤー色調補正を開く',
+    description: '選択中のレイヤー／フォルダの色調補正パネルを起動',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'openLayerFilter',
+    category: 'レイヤー',
+    label: '仕上げフィルタを開く',
+    description: 'ガウスぼかし・線画抽出・グラデーションマップ等のフィルタを起動',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'flipLayerDataHorizontal',
+    category: 'レイヤー',
+    label: '選択レイヤーを左右反転（描画データ）',
+    description: '選択中のレイヤー／フォルダ配下のピクセルデータを左右反転',
+    defaultBinding: {...EMPTY_KEY_BINDING},
   },
   {
     id: 'zoomIn',
@@ -333,6 +443,49 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     defaultBinding: {code: 'Digit0', key: '0', mod: false, shift: false, alt: false},
   },
   {
+    id: 'flipCanvasViewHorizontal',
+    category: 'キャンバス操作',
+    label: '左右反転プレビュー（表示のみ）',
+    defaultBinding: {code: 'KeyH', key: 'H', mod: false, shift: true, alt: false},
+  },
+  {
+    id: 'flipCanvasDataHorizontal',
+    category: 'キャンバス操作',
+    label: 'キャンバス全体を左右反転（描画データ）',
+    description: '全ロック解除レイヤーの描画データ自体を左右反転（1ステップUndo対応）',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'toggleNavigator',
+    category: 'キャンバス操作',
+    label: 'ナビゲーター小窓を開閉',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'toggleReferenceWindow',
+    category: 'キャンバス操作',
+    label: 'リファレンス小窓を開閉',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'prevPage',
+    category: 'キャンバス操作',
+    label: '前のページへ',
+    defaultBinding: {code: 'PageUp', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'nextPage',
+    category: 'キャンバス操作',
+    label: '次のページへ',
+    defaultBinding: {code: 'PageDown', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'openPageOverview',
+    category: 'キャンバス操作',
+    label: 'ページ一覧を開く',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
     id: 'toggleDock',
     category: 'キャンバス操作',
     label: 'ツールバー（ドック）を開閉',
@@ -342,12 +495,14 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     id: 'undo',
     category: '編集・保存',
     label: '元に戻す',
+    description: '長押しで連続元に戻す',
     defaultBinding: {code: 'KeyZ', key: 'Z', mod: true, shift: false, alt: false},
   },
   {
     id: 'redo',
     category: '編集・保存',
     label: 'やり直す',
+    description: '長押しで連続やり直す',
     defaultBinding: {code: 'KeyZ', key: 'Z', mod: true, shift: true, alt: false},
   },
   {
@@ -373,6 +528,18 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
     category: '編集・保存',
     label: '選択範囲を解除',
     defaultBinding: {code: 'KeyD', key: 'D', mod: true, shift: false, alt: false},
+  },
+  {
+    id: 'openTextInsert',
+    category: '編集・保存',
+    label: 'テキスト挿入を開く',
+    defaultBinding: {...EMPTY_KEY_BINDING},
+  },
+  {
+    id: 'openTimelapseModal',
+    category: '編集・保存',
+    label: 'タイムラプスを開く',
+    defaultBinding: {...EMPTY_KEY_BINDING},
   },
   {
     id: 'exportImage',
@@ -424,7 +591,12 @@ export function sanitizeShortcutMap(raw: unknown): ShortcutMap {
       typeof candidate.code === 'string' && candidate.code.length > 0;
     const hasKey =
       typeof candidate.key === 'string' && candidate.key.length > 0;
-    if (!hasCode && !hasKey) continue;
+    if (!hasCode && !hasKey) {
+      if (typeof candidate.code === 'string') {
+        defaults[def.id] = {...EMPTY_KEY_BINDING};
+      }
+      continue;
+    }
 
     // Migrate untouched legacy US physical symbol defaults cleanly to layout-independent defaults
     const legacy = LEGACY_SYMBOL_DEFAULTS[def.id];
@@ -474,6 +646,9 @@ export function saveShortcuts(map: ShortcutMap): void {
 }
 
 export function bindingsEqual(a: KeyBinding, b: KeyBinding): boolean {
+  if (isKeyBindingEmpty(a) || isKeyBindingEmpty(b)) {
+    return false;
+  }
   if (
     a.code === 'Alt' ||
     b.code === 'Alt' ||
@@ -629,6 +804,9 @@ export function matchesKeyBinding(
   e: KeyboardEvent,
   binding: KeyBinding
 ): boolean {
+  if (isKeyBindingEmpty(binding)) {
+    return false;
+  }
   const isMod = e.ctrlKey || e.metaKey;
 
   if (binding.code === 'Alt') {
@@ -742,6 +920,9 @@ export function matchesKeyBindingRelease(
   e: KeyboardEvent,
   binding: KeyBinding
 ): boolean {
+  if (isKeyBindingEmpty(binding)) {
+    return false;
+  }
   if (binding.code === 'Shift') {
     return e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.key === 'Shift';
   }
@@ -770,6 +951,9 @@ export function matchesKeyBindingRelease(
 }
 
 export function formatKeyBinding(binding: KeyBinding, isMac: boolean): string {
+  if (isKeyBindingEmpty(binding)) {
+    return '';
+  }
   if (binding.code === 'Alt') {
     return isMac ? 'Option (⌥)' : 'Alt';
   }
@@ -812,6 +996,9 @@ export function findConflictingAction(
   candidate: KeyBinding,
   excludeId: ShortcutActionId
 ): ShortcutActionId | null {
+  if (isKeyBindingEmpty(candidate)) {
+    return null;
+  }
   for (const def of SHORTCUT_DEFINITIONS) {
     if (def.id === excludeId) continue;
     if (bindingsEqual(map[def.id], candidate)) {

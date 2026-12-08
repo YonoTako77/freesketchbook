@@ -27,6 +27,8 @@ import {
   SelectionLayerScope,
   SelectionShape,
   isLayerEditable,
+  isLayerEffectivelyLocked,
+  isLayerEffectivelyVisible,
 } from '../types/board';
 import {Point2D, WorldBounds, clamp, radToDeg} from '../engine/cameraMath';
 import {
@@ -93,6 +95,7 @@ interface SelectionOverlayProps {
   onCommitTransform: () => void;
   isImageTrimmed?: boolean;
   onOpenImageTrim?: () => void;
+  onTogglePerspectiveMode?: () => void;
 }
 
 const SCOPE_OPTIONS: ReadonlyArray<{
@@ -146,6 +149,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   onCommitTransform,
   isImageTrimmed = false,
   onOpenImageTrim,
+  onTogglePerspectiveMode,
 }) => {
   const [isTargetMenuOpen, setIsTargetMenuOpen] = useState(false);
   const toolbarContainerRef = useRef<HTMLDivElement | null>(null);
@@ -321,31 +325,44 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
         ? `表示中·${targetCount}`
         : `個別·${targetCount}`;
 
+  const isPerspectiveMode = Boolean(
+    transformSession?.transform.perspectiveCorners
+  );
+
   const resizeHandles: Array<{
     id: TransformHandleId;
     pos: Point2D;
     label: string;
     isCorner: boolean;
   }> = transformBox
-    ? [
-        {id: 'nw', pos: transformBox.corners.nw, label: '左上から拡大縮小', isCorner: true},
-        {id: 'ne', pos: transformBox.corners.ne, label: '右上から拡大縮小', isCorner: true},
-        {id: 'se', pos: transformBox.corners.se, label: '右下から拡大縮小', isCorner: true},
-        {id: 'sw', pos: transformBox.corners.sw, label: '左下から拡大縮小', isCorner: true},
-        {id: 'n', pos: transformBox.edges.n, label: '上辺から縦方向に伸縮', isCorner: false},
-        {id: 'e', pos: transformBox.edges.e, label: '右辺から横方向に伸縮', isCorner: false},
-        {id: 's', pos: transformBox.edges.s, label: '下辺から縦方向に伸縮', isCorner: false},
-        {id: 'w', pos: transformBox.edges.w, label: '左辺から横方向に伸縮', isCorner: false},
-      ]
+    ? isPerspectiveMode
+      ? [
+          {id: 'nw', pos: transformBox.corners.nw, label: '左上コーナーを自由変形', isCorner: true},
+          {id: 'ne', pos: transformBox.corners.ne, label: '右上コーナーを自由変形', isCorner: true},
+          {id: 'se', pos: transformBox.corners.se, label: '右下コーナーを自由変形', isCorner: true},
+          {id: 'sw', pos: transformBox.corners.sw, label: '左下コーナーを自由変形', isCorner: true},
+        ]
+      : [
+          {id: 'nw', pos: transformBox.corners.nw, label: '左上から拡大縮小', isCorner: true},
+          {id: 'ne', pos: transformBox.corners.ne, label: '右上から拡大縮小', isCorner: true},
+          {id: 'se', pos: transformBox.corners.se, label: '右下から拡大縮小', isCorner: true},
+          {id: 'sw', pos: transformBox.corners.sw, label: '左下から拡大縮小', isCorner: true},
+          {id: 'n', pos: transformBox.edges.n, label: '上辺から縦方向に伸縮', isCorner: false},
+          {id: 'e', pos: transformBox.edges.e, label: '右辺から横方向に伸縮', isCorner: false},
+          {id: 's', pos: transformBox.edges.s, label: '下辺から縦方向に伸縮', isCorner: false},
+          {id: 'w', pos: transformBox.edges.w, label: '左辺から横方向に伸縮', isCorner: false},
+        ]
     : [];
 
   const liveTransformTelemetry =
     transformSession && activeTransformHandle
-      ? activeTransformHandle === 'rotate'
-        ? `${Math.round(radToDeg(transformSession.transform.rotation))}°`
-        : activeTransformHandle !== 'move'
-          ? `${Math.round(transformSession.transform.scaleX * 100)}% × ${Math.round(transformSession.transform.scaleY * 100)}%`
-          : null
+      ? isPerspectiveMode && activeTransformHandle !== 'move'
+        ? '自由変形'
+        : activeTransformHandle === 'rotate'
+          ? `${Math.round(radToDeg(transformSession.transform.rotation))}°`
+          : activeTransformHandle !== 'move'
+            ? `${Math.round(transformSession.transform.scaleX * 100)}% × ${Math.round(transformSession.transform.scaleY * 100)}%`
+            : null
       : null;
 
   return (
@@ -400,7 +417,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           </>
         )}
 
-        {/* 3) Transform bounding frame & rotation stem */}
+        {/* 3) Transform bounding frame & rotation stem (or perspective guide cross) */}
         {transformBox && (
           <>
             <polygon
@@ -423,26 +440,53 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
                 transformBox.corners.sw,
               ])}
               fill="none"
-              stroke="#2563EB"
-              strokeWidth={1.5}
+              stroke={isPerspectiveMode ? '#4F46E5' : '#2563EB'}
+              strokeWidth={1.6}
               strokeLinejoin="round"
             />
-            <line
-              x1={transformBox.edges.n.x}
-              y1={transformBox.edges.n.y}
-              x2={transformBox.rotateHandle.x}
-              y2={transformBox.rotateHandle.y}
-              stroke="rgba(255, 255, 255, 0.92)"
-              strokeWidth={3}
-            />
-            <line
-              x1={transformBox.edges.n.x}
-              y1={transformBox.edges.n.y}
-              x2={transformBox.rotateHandle.x}
-              y2={transformBox.rotateHandle.y}
-              stroke="#2563EB"
-              strokeWidth={1.5}
-            />
+            {isPerspectiveMode ? (
+              <>
+                <line
+                  x1={transformBox.edges.n.x}
+                  y1={transformBox.edges.n.y}
+                  x2={transformBox.edges.s.x}
+                  y2={transformBox.edges.s.y}
+                  stroke="#4F46E5"
+                  strokeOpacity={0.4}
+                  strokeWidth={1}
+                  strokeDasharray="4 4"
+                />
+                <line
+                  x1={transformBox.edges.w.x}
+                  y1={transformBox.edges.w.y}
+                  x2={transformBox.edges.e.x}
+                  y2={transformBox.edges.e.y}
+                  stroke="#4F46E5"
+                  strokeOpacity={0.4}
+                  strokeWidth={1}
+                  strokeDasharray="4 4"
+                />
+              </>
+            ) : (
+              <>
+                <line
+                  x1={transformBox.edges.n.x}
+                  y1={transformBox.edges.n.y}
+                  x2={transformBox.rotateHandle.x}
+                  y2={transformBox.rotateHandle.y}
+                  stroke="rgba(255, 255, 255, 0.92)"
+                  strokeWidth={3}
+                />
+                <line
+                  x1={transformBox.edges.n.x}
+                  y1={transformBox.edges.n.y}
+                  x2={transformBox.rotateHandle.x}
+                  y2={transformBox.rotateHandle.y}
+                  stroke="#2563EB"
+                  strokeWidth={1.5}
+                />
+              </>
+            )}
           </>
         )}
       </svg>
@@ -465,7 +509,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
             />
           </svg>
 
-          {/* 8 Resize Handles (4 corners + 4 edge midpoints) */}
+          {/* Corner / Edge Handles */}
           {resizeHandles.map((h) => (
             <button
               key={h.id}
@@ -480,31 +524,35 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
               }}
             >
               <span
-                className={`block bg-white border-[1.5px] border-zinc-900 shadow-sm transition-transform group-hover:scale-115 ${
-                  h.isCorner
-                    ? 'w-3 h-3 rounded-[3px]'
-                    : 'w-2.5 h-2.5 rounded-full border-blue-600'
+                className={`block shadow-sm transition-transform group-hover:scale-115 ${
+                  isPerspectiveMode
+                    ? 'w-3.5 h-3.5 rounded-[3px] rotate-45 bg-indigo-600 border-2 border-white ring-1 ring-indigo-600'
+                    : h.isCorner
+                      ? 'w-3 h-3 rounded-[3px] bg-white border-[1.5px] border-zinc-900'
+                      : 'w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-blue-600'
                 }`}
               />
             </button>
           ))}
 
-          {/* Top Rotation Handle */}
-          <button
-            type="button"
-            aria-label="回転（Shiftで15度スナップ）"
-            title="ドラッグで回転（Shiftで15°刻み）"
-            onPointerDown={(e) => onStartTransformHandle('rotate', e)}
-            className="fixed -translate-x-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center pointer-events-auto touch-canvas cursor-grab active:cursor-grabbing group"
-            style={{
-              left: `${transformBox.rotateHandle.x}px`,
-              top: `${transformBox.rotateHandle.y}px`,
-            }}
-          >
-            <span className="w-5 h-5 rounded-full bg-white border-[1.5px] border-blue-600 shadow-sm flex items-center justify-center text-blue-600 transition-transform group-hover:scale-110">
-              <RotateCw className="w-3 h-3" />
-            </span>
-          </button>
+          {/* Top Rotation Handle (hidden in 4-corner perspective free transform mode) */}
+          {!isPerspectiveMode && (
+            <button
+              type="button"
+              aria-label="回転（Shiftで15度スナップ）"
+              title="ドラッグで回転（Shiftで15°刻み）"
+              onPointerDown={(e) => onStartTransformHandle('rotate', e)}
+              className="fixed -translate-x-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center pointer-events-auto touch-canvas cursor-grab active:cursor-grabbing group"
+              style={{
+                left: `${transformBox.rotateHandle.x}px`,
+                top: `${transformBox.rotateHandle.y}px`,
+              }}
+            >
+              <span className="w-5 h-5 rounded-full bg-white border-[1.5px] border-blue-600 shadow-sm flex items-center justify-center text-blue-600 transition-transform group-hover:scale-110">
+                <RotateCw className="w-3 h-3" />
+              </span>
+            </button>
+          )}
 
           {/* Live Scale / Angle Readout while Dragging a Handle */}
           {liveTransformTelemetry && (
@@ -578,14 +626,16 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
               {selectionLayerScope === 'custom' && (
                 <div className="space-y-1 pt-0.5">
                   {orderedLayers.map((layer) => {
-                    const editable = isLayerEditable(layer);
+                    const editable = isLayerEditable(layer, layers);
                     const checked =
                       editable && selectionCustomLayerIds.includes(layer.id);
-                    const statusText = !layer.visible
-                      ? '非表示'
-                      : layer.locked
-                        ? 'ロック中'
-                        : null;
+                    const statusText = layer.isFolder
+                      ? 'フォルダ'
+                      : !isLayerEffectivelyVisible(layer, layers)
+                        ? '非表示'
+                        : isLayerEffectivelyLocked(layer, layers)
+                          ? 'ロック中'
+                          : null;
                     return (
                       <button
                         key={layer.id}
@@ -732,6 +782,42 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
                       <div className="w-px h-6 bg-zinc-200/80 mx-0.5 shrink-0" />
                     </>
                   )}
+
+                {onTogglePerspectiveMode && (
+                  <button
+                    type="button"
+                    onClick={onTogglePerspectiveMode}
+                    aria-pressed={isPerspectiveMode}
+                    title={
+                      isPerspectiveMode
+                        ? '自由変形（4隅射影）を解除して通常変形へ戻る'
+                        : '自由変形（4隅を独立ドラッグしてパース変形）'
+                    }
+                    className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      isPerspectiveMode
+                        ? 'bg-indigo-600 text-white shadow-xs hover:bg-indigo-700'
+                        : 'text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
+                    }`}
+                  >
+                    <svg
+                      viewBox="0 0 20 20"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.7"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="w-4 h-4 shrink-0"
+                      aria-hidden="true"
+                    >
+                      <polygon points="5,3.5 16.5,5.5 15,16.5 3.5,14.5" />
+                      <circle cx="5" cy="3.5" r="1.4" fill="currentColor" stroke="none" />
+                      <circle cx="16.5" cy="5.5" r="1.4" fill="currentColor" stroke="none" />
+                      <circle cx="15" cy="16.5" r="1.4" fill="currentColor" stroke="none" />
+                      <circle cx="3.5" cy="14.5" r="1.4" fill="currentColor" stroke="none" />
+                    </svg>
+                    <span className="hidden sm:inline">自由変形</span>
+                  </button>
+                )}
 
                 <button
                   type="button"

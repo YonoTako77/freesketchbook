@@ -71,8 +71,10 @@ export function evaluateAirbrushFalloff(
 }
 
 /**
- * Computes flow-compensated per-dab alpha so a single stroke pass lays down a silky,
- * size-independent veil while repeated passes gradually build up to full saturation.
+ * Computes flow-compensated per-dab coverage for 32-bit Float32Array coverage accumulation.
+ * Because accumulation occurs in full 32-bit floating point with zero 8-bit quantization,
+ * even large 300-500px airbrushes smoothly accumulate ultra-fine mist without edge darkening,
+ * missed outer fringes, or linear banding.
  */
 export function computeAirbrushDabAlpha(
   opacity: number,
@@ -83,25 +85,25 @@ export function computeAirbrushDabAlpha(
 ): number {
   const targetFlow = clamp(opacity * opacityFactor, 0.01, 1);
   const overlap = Math.max(1, (2 * radius) / Math.max(0.5, stepDist));
-  const chordFactor = 0.46 + 0.46 * clamp(hardness, 0, 1);
+  const chordFactor = 0.44 + 0.48 * clamp(hardness, 0, 1);
   const effN = Math.max(1, overlap * chordFactor);
 
-  // Classic airbrush buildup curve: gentle single-pass veil that smoothly compounds on overlap
+  // Smooth single-pass veil that builds organically on repeated passes
   const passCoverage =
     targetFlow >= 0.99
-      ? 0.94
-      : clamp(Math.pow(targetFlow, 1.15) * 0.68, 0.015, 0.91);
+      ? 0.95
+      : clamp(Math.pow(targetFlow, 1.12) * 0.72, 0.012, 0.92);
   const rawAlpha = 1 - Math.pow(1 - passCoverage, 1 / effN);
-  // Stay safely above 8-bit alpha quantization floor (1/255)
-  return clamp(rawAlpha, 0.012, 1);
+  // Full 32-bit float precision allows tiny per-dab coverage down to 0.0005 cleanly
+  return clamp(rawAlpha, 0.0005, 1);
 }
 
 /**
  * Computes dense arc-length dab spacing for silky, bead-free airbrush paint strokes.
  */
 export function computeAirbrushPaintStepDist(radius: number): number {
-  const maxStep = Math.max(4.5, radius * 0.16);
-  return clamp(radius * 0.14, 0.9, maxStep);
+  const maxStep = Math.max(4.0, radius * 0.14);
+  return clamp(radius * 0.12, 0.85, maxStep);
 }
 
 /**
@@ -110,6 +112,195 @@ export function computeAirbrushPaintStepDist(radius: number): number {
 export function computeAirbrushBlurStepDist(radius: number): number {
   const maxStep = Math.max(8.5, radius * 0.26);
   return clamp(radius * 0.26, 1.5, maxStep);
+}
+
+const FALLOFF_LUT_SIZE = 1024;
+const falloffLutCache = new Map<number, Float32Array>();
+
+export function getAirbrushFalloffLut(hardness: number): Float32Array {
+  const hQ = Math.round(clamp(hardness, 0, 1) * 100);
+  const cached = falloffLutCache.get(hQ);
+  if (cached) return cached;
+  const lut = new Float32Array(FALLOFF_LUT_SIZE);
+  const hVal = hQ / 100;
+  const invLast = 1 / (FALLOFF_LUT_SIZE - 1);
+  for (let i = 0; i < FALLOFF_LUT_SIZE; i++) {
+    lut[i] = evaluateAirbrushFalloff(i * invLast, hVal);
+  }
+  falloffLutCache.set(hQ, lut);
+  return lut;
+}
+
+export interface AirbrushCoverageTile {
+  tx: number;
+  ty: number;
+  coverage: Float32Array;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D | null;
+  imageData: ImageData | null;
+}
+
+/**
+ * Fast deterministic integer hash returning [0, 1) for world-locked fine mist grain
+ * and sub-LSB alpha dithering (eliminates 8-bit Mach banding on huge soft gradients).
+ */
+function hash2d01(x: number, y: number, seed: number): number {
+  let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) * (1 / 4294967296);
+}
+
+/**
+ * Accumulates a batch of airbrush dabs directly into a single tile's 32-bit Float32Array
+ * coverage buffer and composites the touched sub-rectangle onto `tile.canvas` using one
+ * exact RGB color (zero 8-bit repeated-over darkening or streaking).
+ */
+export function accumulateAirbrushDabsIntoTile(
+  tile: AirbrushCoverageTile,
+  tileSize: number,
+  color: string,
+  hardness: number,
+  grain: number,
+  dabs: readonly AirbrushDabSample[]
+): boolean {
+  if (dabs.length === 0 || !tile.ctx) return false;
+
+  const tileWorldX = tile.tx * tileSize;
+  const tileWorldY = tile.ty * tileSize;
+  const lut = getAirbrushFalloffLut(hardness);
+  const lutMax = FALLOFF_LUT_SIZE - 1;
+  const cov = tile.coverage;
+  const gVal = clamp(grain, 0, 1);
+  const hasGrain = gVal > 0.005;
+
+  let dirtyMinX = tileSize;
+  let dirtyMinY = tileSize;
+  let dirtyMaxX = -1;
+  let dirtyMaxY = -1;
+
+  for (let dIdx = 0; dIdx < dabs.length; dIdx++) {
+    const dab = dabs[dIdx];
+    const r = dab.radius;
+    const alpha = dab.alpha;
+    if (r <= 0.1 || alpha <= 0.0001) continue;
+
+    const localCx = dab.x - tileWorldX;
+    const localCy = dab.y - tileWorldY;
+    const x0 = Math.max(0, Math.floor(localCx - r));
+    const y0 = Math.max(0, Math.floor(localCy - r));
+    const x1 = Math.min(tileSize - 1, Math.ceil(localCx + r));
+    const y1 = Math.min(tileSize - 1, Math.ceil(localCy + r));
+    if (x0 > x1 || y0 > y1) continue;
+
+    if (x0 < dirtyMinX) dirtyMinX = x0;
+    if (y0 < dirtyMinY) dirtyMinY = y0;
+    if (x1 > dirtyMaxX) dirtyMaxX = x1;
+    if (y1 > dirtyMaxY) dirtyMaxY = y1;
+
+    const r2 = r * r;
+    const invRLut = lutMax / r;
+    const invR = 1 / r;
+    const dabSeed = (dab.variantIndex * 1664525 + 1013904223) | 0;
+
+    if (!hasGrain) {
+      for (let py = y0; py <= y1; py++) {
+        const dy = py + 0.5 - localCy;
+        const dy2 = dy * dy;
+        if (dy2 >= r2) continue;
+        const rowOff = py * tileSize;
+        for (let px = x0; px <= x1; px++) {
+          const dx = px + 0.5 - localCx;
+          const dist2 = dx * dx + dy2;
+          if (dist2 >= r2) continue;
+          const lutIdx = Math.min(lutMax, (Math.sqrt(dist2) * invRLut) | 0);
+          const dabCov = lut[lutIdx] * alpha;
+          if (dabCov <= 1e-6) continue;
+          const idx = rowOff + px;
+          const prev = cov[idx];
+          const next = prev + dabCov * (1 - prev);
+          cov[idx] = next > 1 ? 1 : next;
+        }
+      }
+    } else {
+      for (let py = y0; py <= y1; py++) {
+        const dy = py + 0.5 - localCy;
+        const dy2 = dy * dy;
+        if (dy2 >= r2) continue;
+        const rowOff = py * tileSize;
+        const wy = tileWorldY + py;
+        for (let px = x0; px <= x1; px++) {
+          const dx = px + 0.5 - localCx;
+          const dist2 = dx * dx + dy2;
+          if (dist2 >= r2) continue;
+          const dist = Math.sqrt(dist2);
+          const lutIdx = Math.min(lutMax, (dist * invRLut) | 0);
+          const falloff = lut[lutIdx];
+          if (falloff <= 1e-5) continue;
+
+          const normDist = dist * invR;
+          const n = hash2d01(tileWorldX + px, wy, dabSeed);
+          const threshold = gVal * (0.32 + normDist * 0.44);
+          let grainMask: number;
+          if (n < threshold) {
+            grainMask = 0;
+          } else {
+            const remapped = (n - threshold) / Math.max(0.05, 1 - threshold);
+            grainMask = 0.45 + 0.55 * Math.pow(remapped, 0.7);
+          }
+          const dabCov = falloff * (1 - gVal + gVal * grainMask * 1.25) * alpha;
+          if (dabCov <= 1e-6) continue;
+          const idx = rowOff + px;
+          const prev = cov[idx];
+          const next = prev + dabCov * (1 - prev);
+          cov[idx] = next > 1 ? 1 : next;
+        }
+      }
+    }
+  }
+
+  if (dirtyMinX > dirtyMaxX || dirtyMinY > dirtyMaxY) return false;
+
+  if (!tile.imageData) {
+    tile.imageData = tile.ctx.createImageData(tileSize, tileSize);
+  }
+  const data = tile.imageData.data;
+  const rgb = hexToRgb(color);
+  const rByte = rgb.r;
+  const gByte = rgb.g;
+  const bByte = rgb.b;
+
+  // Single-color precision rasterization with subtle triangular dithering on alpha
+  // to prevent 8-bit Mach banding on ultra-soft 300-500px airbrush veils
+  for (let py = dirtyMinY; py <= dirtyMaxY; py++) {
+    const rowOff = py * tileSize;
+    for (let px = dirtyMinX; px <= dirtyMaxX; px++) {
+      const idx = rowOff + px;
+      const c = cov[idx];
+      const p = idx * 4;
+      if (c <= 0.0005) {
+        data[p + 3] = 0;
+        continue;
+      }
+      // 4x4 Bayer-like micro-dither in [-0.35, +0.35] LSB
+      const bayer = (((px & 3) * 5 + (py & 3) * 11) & 15) * (1 / 16) - 0.5;
+      const aByte = Math.max(0, Math.min(255, Math.round(c * 255 + bayer * 0.7)));
+      data[p] = rByte;
+      data[p + 1] = gByte;
+      data[p + 2] = bByte;
+      data[p + 3] = aByte;
+    }
+  }
+
+  tile.ctx.putImageData(
+    tile.imageData,
+    0,
+    0,
+    dirtyMinX,
+    dirtyMinY,
+    dirtyMaxX - dirtyMinX + 1,
+    dirtyMaxY - dirtyMinY + 1
+  );
+  return true;
 }
 
 /**

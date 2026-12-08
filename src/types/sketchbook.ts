@@ -3,9 +3,11 @@ import {
   CameraState,
   DEFAULT_CANVAS_BG,
   LayerConfig,
+  PersistedPageRulers,
   createDefaultGridSettings,
   createDefaultLayers,
   normalizeLayersList,
+  normalizePersistedPageRulers,
 } from './board';
 
 export interface PageBounds {
@@ -20,13 +22,71 @@ export const MIN_DPI = 72;
 export const MAX_DPI = 600;
 export const DEFAULT_PRINT_DPI = 300;
 export const DEFAULT_SCREEN_DPI = 144;
-export const DPI_PRESETS = [72, 150, 300, 350, 600] as const;
+export const DPI_PRESETS = [72, 150, 200, 300, 350, 600] as const;
 export const RESOLUTION_SCALE_OPTIONS = [1, 1.5, 2, 3] as const;
 export const HIGH_RES_PIXEL_THRESHOLD = 6_000_000;
 export const HEAVY_RES_PIXEL_THRESHOLD = 16_000_000;
 export const HIGH_RES_LAYER_ADVISORY = 30;
 export const HIGH_RES_TILE_ADVISORY_TOUCH = 350;
 export const HIGH_RES_TILE_ADVISORY_DESKTOP = 800;
+
+export type MangaBindingDirection = 'rtl' | 'ltr';
+
+export interface MangaTomboSettings {
+  enabled: boolean;
+  bleedMm: number;
+  innerMarginXMm: number;
+  innerMarginYMm: number;
+  includeCenterNodon: boolean;
+  showOnExport: boolean;
+}
+
+export function createDefaultMangaTomboSettings(
+  overrides?: Partial<MangaTomboSettings>
+): MangaTomboSettings {
+  return {
+    enabled: overrides?.enabled ?? false,
+    bleedMm:
+      typeof overrides?.bleedMm === 'number' && Number.isFinite(overrides.bleedMm)
+        ? Math.max(0, Math.min(20, Math.round(overrides.bleedMm * 10) / 10))
+        : 3.0,
+    innerMarginXMm:
+      typeof overrides?.innerMarginXMm === 'number' &&
+      Number.isFinite(overrides.innerMarginXMm)
+        ? Math.max(0, Math.min(80, Math.round(overrides.innerMarginXMm * 10) / 10))
+        : 20.0,
+    innerMarginYMm:
+      typeof overrides?.innerMarginYMm === 'number' &&
+      Number.isFinite(overrides.innerMarginYMm)
+        ? Math.max(0, Math.min(80, Math.round(overrides.innerMarginYMm * 10) / 10))
+        : 20.0,
+    includeCenterNodon: overrides?.includeCenterNodon ?? true,
+    showOnExport: overrides?.showOnExport ?? true,
+  };
+}
+
+export function normalizeMangaBindingDirection(
+  raw: unknown
+): MangaBindingDirection {
+  return raw === 'ltr' ? 'ltr' : 'rtl';
+}
+
+export function normalizeMangaTomboSettings(
+  raw: unknown
+): MangaTomboSettings | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Partial<MangaTomboSettings>;
+  return createDefaultMangaTomboSettings({
+    enabled: Boolean(r.enabled),
+    bleedMm: typeof r.bleedMm === 'number' ? r.bleedMm : 3.0,
+    innerMarginXMm: typeof r.innerMarginXMm === 'number' ? r.innerMarginXMm : 20.0,
+    innerMarginYMm: typeof r.innerMarginYMm === 'number' ? r.innerMarginYMm : 20.0,
+    includeCenterNodon:
+      typeof r.includeCenterNodon === 'boolean' ? r.includeCenterNodon : true,
+    showOnExport:
+      typeof r.showOnExport === 'boolean' ? r.showOnExport : true,
+  });
+}
 
 export type SketchbookSizePresetId =
   | 'device'
@@ -38,6 +98,11 @@ export type SketchbookSizePresetId =
   | 'wide16x9'
   | 'qhd16x9'
   | 'square'
+  | 'manga-b5-300'
+  | 'manga-b5-200'
+  | 'manga-b4-300'
+  | 'manga-b4-200'
+  | 'webtoon'
   | 'custom';
 
 export type SketchbookPresetKind = 'screen' | 'physical';
@@ -61,11 +126,14 @@ export interface SketchbookSizePreset {
   subLabel: string;
   desc: string;
   kind: SketchbookPresetKind;
+  category?: 'standard' | 'manga';
   width: number;
   height: number;
   widthMm?: number;
   heightMm?: number;
   defaultDpi: number;
+  suggestTombo?: boolean;
+  defaultTombo?: Partial<MangaTomboSettings>;
 }
 
 export interface ClampedDimensionsResult {
@@ -311,9 +379,110 @@ export function getSketchbookSizePresets(
       subLabel: '2048×2048 基準',
       desc: 'SNS・アイコン・クロッキー向け (1:1)',
       kind: 'screen',
+      category: 'standard',
       width: 2048,
       height: 2048,
       defaultDpi: DEFAULT_SCREEN_DPI,
+    },
+    {
+      id: 'manga-b5-300',
+      label: '同人誌 B5 (300dpi)',
+      subLabel: '2220×3106 · 塗足3mm',
+      desc: '同人誌 B5 原稿用紙 300dpi（断ち切り込み 188×263mm）',
+      kind: 'physical',
+      category: 'manga',
+      width: 2220,
+      height: 3106,
+      widthMm: 188,
+      heightMm: 263,
+      defaultDpi: 300,
+      suggestTombo: true,
+      defaultTombo: {
+        enabled: true,
+        bleedMm: 3.0,
+        innerMarginXMm: 20.0,
+        innerMarginYMm: 20.0,
+        includeCenterNodon: true,
+        showOnExport: true,
+      },
+    },
+    {
+      id: 'manga-b5-200',
+      label: '同人誌 B5 軽量 (200dpi)',
+      subLabel: '1480×2071 · ネーム向け',
+      desc: '同人誌 B5 軽量原稿 200dpi（ネーム・下書き快適動作）',
+      kind: 'physical',
+      category: 'manga',
+      width: 1480,
+      height: 2071,
+      widthMm: 188,
+      heightMm: 263,
+      defaultDpi: 200,
+      suggestTombo: true,
+      defaultTombo: {
+        enabled: true,
+        bleedMm: 3.0,
+        innerMarginXMm: 20.0,
+        innerMarginYMm: 20.0,
+        includeCenterNodon: true,
+        showOnExport: true,
+      },
+    },
+    {
+      id: 'manga-b4-300',
+      label: '商業誌 B4 (300dpi)',
+      subLabel: '3035×4299 · B4原稿',
+      desc: '商業誌 B4 原稿用紙 300dpi（257×364mm）',
+      kind: 'physical',
+      category: 'manga',
+      width: 3035,
+      height: 4299,
+      widthMm: 257,
+      heightMm: 364,
+      defaultDpi: 300,
+      suggestTombo: true,
+      defaultTombo: {
+        enabled: true,
+        bleedMm: 3.0,
+        innerMarginXMm: 20.0,
+        innerMarginYMm: 20.0,
+        includeCenterNodon: true,
+        showOnExport: true,
+      },
+    },
+    {
+      id: 'manga-b4-200',
+      label: '商業誌 B4 軽量 (200dpi)',
+      subLabel: '2024×2866 · ネーム向け',
+      desc: '商業誌 B4 軽量原稿 200dpi（ネーム・下書き快適動作）',
+      kind: 'physical',
+      category: 'manga',
+      width: 2024,
+      height: 2866,
+      widthMm: 257,
+      heightMm: 364,
+      defaultDpi: 200,
+      suggestTombo: true,
+      defaultTombo: {
+        enabled: true,
+        bleedMm: 3.0,
+        innerMarginXMm: 20.0,
+        innerMarginYMm: 20.0,
+        includeCenterNodon: true,
+        showOnExport: true,
+      },
+    },
+    {
+      id: 'webtoon',
+      label: 'Webtoon 縦長',
+      subLabel: '800×4800 · 144dpi',
+      desc: '縦スクロールマンガ（Webtoon）標準フォーマット',
+      kind: 'screen',
+      category: 'manga',
+      width: 800,
+      height: 4800,
+      defaultDpi: 144,
+      suggestTombo: false,
     },
   ];
 }
@@ -358,16 +527,45 @@ export function resolveBookDpi(
   if (book && typeof book.dpi === 'number' && Number.isFinite(book.dpi)) {
     return clampDpi(book.dpi);
   }
+  if (book && (book.sizePreset === 'manga-b5-200' || book.sizePreset === 'manga-b4-200')) {
+    return 200;
+  }
   if (
     book &&
     (book.sizePreset === 'device' ||
       book.sizePreset === 'wide16x9' ||
       book.sizePreset === 'qhd16x9' ||
-      book.sizePreset === 'square')
+      book.sizePreset === 'square' ||
+      book.sizePreset === 'webtoon')
   ) {
     return DEFAULT_SCREEN_DPI;
   }
   return DEFAULT_PRINT_DPI;
+}
+
+export function resolvePageDimensions(
+  book: Pick<SketchbookRecord, 'pageWidth' | 'pageHeight'>,
+  page?: Pick<SketchbookPageRecord, 'isSpread'> | null
+): PageBounds {
+  const baseW = Math.max(1, Math.round(book.pageWidth));
+  const baseH = Math.max(1, Math.round(book.pageHeight));
+  return {
+    width: page?.isSpread ? Math.min(MAX_PAGE_DIM, baseW * 2) : baseW,
+    height: baseH,
+  };
+}
+
+export function resolvePageTombo(
+  book?: Pick<SketchbookRecord, 'defaultTombo'> | null,
+  page?: Pick<SketchbookPageRecord, 'tombo'> | null
+): MangaTomboSettings {
+  if (page?.tombo) {
+    return createDefaultMangaTomboSettings(page.tombo);
+  }
+  if (book?.defaultTombo) {
+    return createDefaultMangaTomboSettings(book.defaultTombo);
+  }
+  return createDefaultMangaTomboSettings();
 }
 
 export interface SketchbookPageRecord {
@@ -376,6 +574,10 @@ export interface SketchbookPageRecord {
   layers: LayerConfig[];
   backgroundColor: string;
   grid?: BoardGridSettings;
+  pageRulers?: PersistedPageRulers;
+  isSpread?: boolean;
+  tombo?: MangaTomboSettings;
+  timelapseEnabled?: boolean;
   thumbnailDataUrl?: string;
   createdAt: number;
   updatedAt: number;
@@ -389,6 +591,9 @@ export interface SketchbookRecord {
   sizePreset: SketchbookSizePresetId;
   dpi?: number;
   resolutionScale?: number;
+  bindingDirection?: MangaBindingDirection;
+  defaultSpread?: boolean;
+  defaultTombo?: MangaTomboSettings;
   defaultBackgroundColor: string;
   defaultGrid: BoardGridSettings;
   pageIds: string[];
@@ -433,10 +638,17 @@ export function clampPageDimension(val: number): number {
 export function createNewSketchbookPage(
   book: Pick<
     SketchbookRecord,
-    'id' | 'defaultBackgroundColor' | 'defaultGrid'
-  >
+    'id' | 'defaultBackgroundColor' | 'defaultGrid' | 'defaultSpread' | 'defaultTombo'
+  >,
+  overrides?: {isSpread?: boolean; tombo?: MangaTomboSettings}
 ): SketchbookPageRecord {
   const now = Date.now();
+  const isSpread = overrides?.isSpread ?? Boolean(book.defaultSpread);
+  const tombo = overrides?.tombo
+    ? createDefaultMangaTomboSettings(overrides.tombo)
+    : book.defaultTombo
+      ? createDefaultMangaTomboSettings(book.defaultTombo)
+      : undefined;
   return {
     id: generatePageId(),
     bookId: book.id,
@@ -446,6 +658,8 @@ export function createNewSketchbookPage(
       ...createDefaultGridSettings(),
       ...(book.defaultGrid ?? {}),
     },
+    ...(isSpread ? {isSpread: true} : {}),
+    ...(tombo ? {tombo} : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -458,6 +672,9 @@ export function createNewSketchbook(params: {
   sizePreset: SketchbookSizePresetId;
   dpi?: number;
   resolutionScale?: number;
+  bindingDirection?: MangaBindingDirection;
+  defaultSpread?: boolean;
+  defaultTombo?: MangaTomboSettings;
   defaultBackgroundColor?: string;
   defaultGrid?: BoardGridSettings;
 }): {book: SketchbookRecord; firstPage: SketchbookPageRecord} {
@@ -466,10 +683,20 @@ export function createNewSketchbook(params: {
   const defaultBackgroundColor =
     params.defaultBackgroundColor || DEFAULT_CANVAS_BG;
   const defaultGrid = params.defaultGrid ?? createDefaultGridSettings();
+  const bindingDirection = normalizeMangaBindingDirection(
+    params.bindingDirection
+  );
+  const defaultSpread = Boolean(params.defaultSpread);
+  const defaultTombo = params.defaultTombo
+    ? createDefaultMangaTomboSettings(params.defaultTombo)
+    : undefined;
+
   const firstPage = createNewSketchbookPage({
     id: bookId,
     defaultBackgroundColor,
     defaultGrid,
+    defaultSpread,
+    defaultTombo,
   });
 
   const fitted = fitDimensionsWithinLimits(
@@ -488,15 +715,22 @@ export function createNewSketchbook(params: {
     dpi:
       params.dpi !== undefined
         ? clampDpi(params.dpi)
-        : params.sizePreset === 'device' ||
-            params.sizePreset === 'wide16x9' ||
-            params.sizePreset === 'square'
-          ? DEFAULT_SCREEN_DPI
-          : DEFAULT_PRINT_DPI,
+        : params.sizePreset === 'manga-b5-200' ||
+            params.sizePreset === 'manga-b4-200'
+          ? 200
+          : params.sizePreset === 'device' ||
+              params.sizePreset === 'wide16x9' ||
+              params.sizePreset === 'square' ||
+              params.sizePreset === 'webtoon'
+            ? DEFAULT_SCREEN_DPI
+            : DEFAULT_PRINT_DPI,
     resolutionScale:
       params.resolutionScale !== undefined
         ? clampResolutionScale(params.resolutionScale)
         : 1,
+    bindingDirection,
+    ...(defaultSpread ? {defaultSpread: true} : {}),
+    ...(defaultTombo ? {defaultTombo} : {}),
     defaultBackgroundColor,
     defaultGrid,
     pageIds: [firstPage.id],
@@ -517,6 +751,7 @@ export function normalizeSketchbookPage(
     0,
     MAX_SKETCHBOOK_LAYERS
   );
+  const normalizedTombo = normalizeMangaTomboSettings(raw.tombo);
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : generatePageId(),
     bookId:
@@ -532,6 +767,12 @@ export function normalizeSketchbookPage(
     grid: raw.grid
       ? {...createDefaultGridSettings(), ...raw.grid}
       : createDefaultGridSettings(),
+    ...(raw.pageRulers
+      ? {pageRulers: normalizePersistedPageRulers(raw.pageRulers)}
+      : {}),
+    ...(raw.isSpread ? {isSpread: true} : {}),
+    ...(normalizedTombo ? {tombo: normalizedTombo} : {}),
+    ...(raw.timelapseEnabled ? {timelapseEnabled: true} : {}),
     thumbnailDataUrl:
       typeof raw.thumbnailDataUrl === 'string'
         ? raw.thumbnailDataUrl
@@ -579,12 +820,14 @@ export function computeFitPageCamera(
 export function computeBookFitCamera(
   book: Pick<SketchbookRecord, 'pageWidth' | 'pageHeight' | 'sizePreset'>,
   vw: number,
-  vh: number
+  vh: number,
+  page?: Pick<SketchbookPageRecord, 'isSpread'> | null
 ): CameraState {
-  const isDevicePreset = book.sizePreset === 'device';
+  const dims = resolvePageDimensions(book, page);
+  const isDevicePreset = book.sizePreset === 'device' && !page?.isSpread;
   return computeFitPageCamera(
-    book.pageWidth,
-    book.pageHeight,
+    dims.width,
+    dims.height,
     vw,
     vh,
     isDevicePreset ? 0 : 64,
